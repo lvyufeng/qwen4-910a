@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Models / images / large artifacts
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+models/
+weights/
+images/
+
+# vLLM / Ascend logs
+logs/
+*.log
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
