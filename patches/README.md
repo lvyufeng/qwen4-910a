@@ -1,29 +1,50 @@
-# Patches (vllm-ascend 0.30 910A + Qwen4)
+# Qwen4-35B-A3B 910A patches
 
-**状态：待发布。**
+本目录包含在 Ascend 910A + CANN 9.2 + vLLM 0.30 上实际运行 Qwen4-35B-A3B 的
+模型实现与 vLLM 适配代码。上游 `vllm_ascend` 0.30 的 910A legacy 栈没有 Qwen4、
+`EngramConfig`、QSA/GDN kernel，因此采用纯 torch/torch_npu 核心 + vLLM V2 adapter。
 
-910A 社区 vLLM 0.30 栈只认识 Qwen3.5 系（Qwen3.6-35B-A3B、Qwen3.8-27B）。
-Qwen4-35B-A3B 的 HF 架构是 `Qwen4MoeForConditionalGeneration`，在 vLLM 中映射到
-`Qwen4ExpForConditionalGeneration`（`vllm/models/qwen4_exp`）；vLLM 0.30 没有该
-模型和 `EngramConfig`。需要从 vllm-ascend main 的 `vllm_ascend/models/qwen4_exp/`
-回移，并在 910A legacy 栈上补齐算子。
+## 文件
 
-计划按补丁主题拆分（每个补丁可独立 `git am` / `git apply`）：
-
-| 补丁 | 内容 |
+| 文件 | 内容 |
 |---|---|
-| `01-model-registry` | `Qwen4MoeForConditionalGeneration` / `Qwen4ExpForConditionalGeneration` 注册与配置 |
-| `02-qwen4-model` | `qwen4_exp` 模型：GDN、QSA/indexer、hc、PLE、MTP、vision |
-| `03-engram-offload` | `EngramConfig` + `engram_config.cpu_offload`；910A host 表选行/拷贝路径 |
-| `04-ops-910a` | 910A legacy 算子：QSA indexer、PLE lookup、hc、int8 专家 |
-| `05-hardware-gating` | soc 104 → A2 映射后关闭 `use_qsa_hotpath()` 等 A2/A3 专属路径 |
-| `06-quant-w8a8` | 路由专家 int8（msmodelslim/llm-compressor），其余层保持 FP16 |
+| `qwen4_ascend/core.py` | Qwen4 文本核心：30 层 GDN + 10 层 QSA、256 专家 top-8 MoE + shared expert、GatedResidual HC mixer、PLE/Engram host 表、TP all-reduce；含 QSA decode 固定 KV pad、int8 路由专家（`QWEN4_910A_EXPERTS_INT8=weight/w8a8`） |
+| `qwen4_ascend/vllm_model.py` | `Qwen4AscendForCausalLM`：接入 vLLM V2 runner，bucket padding（warmup T=1 / profile T=16）、`prepare_inputs` / `compute_logits`、dummy `Attention` 注册、把 `max_model_len` 传给 QSA decode pad |
+| `qwen4_ascend/sampling_fallback.py` | V2 sampler 的 PyTorch fallback：`gumbel_sample`（greedy device fast path + 确定性 CPU Gumbel 非 greedy）、`apply_temperature`、`post_update`、`gather_block_tables`、`compute_slot_mappings`、`prepare_pos_seq_lens` 等，及 `[qwen4-rt]` profiling 包装 |
+| `qwen4_ascend/__init__.py` | 包入口 |
 
-约定：
+## 安装
 
-- 基线：910A 定制镜像内的 `vllm-ascend 0.30.0rc2/rc3` + `vLLM 0.30.0`。
-- 补丁文件放在本目录，命名 `0001-*.patch` 等；每个补丁说明适用基线 commit。
-- 相关上游路径：
-  - [vllm-ascend Qwen4-35B-A3B 教程](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/Qwen4-35B-A3B.md)
-  - [vllm-ascend Qwen PLE 文档](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/qwen_shared_ple.md)
-  - [vllm-ascend Engram 文档](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/shared_engram_rdma.md)
+```bash
+python scripts/install_qwen4_vllm.py
+```
+
+脚本会把 `patches/qwen4_ascend` 复制到
+`<site-packages>/vllm_ascend/models/qwen4_910a`，并在
+`vllm/model_executor/models/registry.py` 注册 `Qwen4AscendForCausalLM`（幂等，保留备份）。
+修改 `core.py` / `sampling_fallback.py` / `vllm_model.py` 后需重新执行安装脚本再启动服务。
+
+## W8A8 说明
+
+本机 910A + CANN 9.2 实测不支持 ACLNN int8 matmul（详见
+[`../docs/implementation.md`](../docs/implementation.md) 第 2.3 节）：
+`npu_quant_matmul` / `npu_trans_quant_param` / `npu_weight_quant_batchmatmul` 均报错，
+`torch._int_mm` 回退 CPU。因此这里提供：
+
+- `QWEN4_910A_EXPERTS_INT8=weight`：路由专家权重 per-channel 对称 int8 存储（int8 +
+  fp16 scale），forward 即时反量化到 fp16 后 bmm；其余层 FP16。TP4 每卡权重
+  19.13GiB → 11.67GiB。
+- `QWEN4_910A_EXPERTS_INT8=w8a8`：在 weight 基础上对专家输入/激活做 per-token
+  int8 量化再反量化，用于 W8A8 数值精度评估；延迟比 FP16 高约 17%（无 int8 计算单元，
+  纯模拟开销）。
+- `0`：FP16。
+
+未来若 CANN/驱动提供 910A int8 Cube 算子，可在 `Qwen4MoE` 中把反量化后的
+`torch.bmm` 替换为 int8 GEMM + int32 累加，复用现有量化存储/加载。
+
+## 备注
+
+- 模型文本配置通过 `scripts/prepare_qwen4_text_config.py` 生成（禁用 mRoPE）。
+- PLE 表常驻 host CPU，不随 `.to(npu)` 搬运；每步只拷贝命中的 ngram 行。
+- 旧的规划文档 `docs/deployment.md` 中关于直接回移上游 `qwen4_exp`、`--quantization ascend`
+  和 Engram UVA 的内容为早期设想，实际实现以 `docs/implementation.md` 为准。

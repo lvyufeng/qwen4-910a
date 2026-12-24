@@ -42,6 +42,39 @@ def _prof_add(name: str, dt: float) -> None:
         entry[1] += 1.0
 
 
+_TORCH_NPU_RMS = None
+
+
+def _rms_norm_op(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    """RMSNorm over the last dim; uses the 910A-fused npu_rms_norm when available.
+
+    ``torch.nn.functional.rms_norm`` adds ~100us of Python/dispatcher overhead
+    per call on this stack, while ``torch_npu.npu_rms_norm`` is ~40us.
+    ``weight`` must be 1-D with the same dtype as ``x``.
+    """
+    global _TORCH_NPU_RMS
+    if _TORCH_NPU_RMS is None:
+        try:
+            import torch_npu
+
+            _TORCH_NPU_RMS = getattr(torch_npu, "npu_rms_norm", False)
+        except Exception:
+            _TORCH_NPU_RMS = False
+    if _TORCH_NPU_RMS is not False and x.device.type == "npu":
+        return _TORCH_NPU_RMS(x, weight, eps)[0]
+    return F.rms_norm(x, (x.shape[-1],), weight, eps)
+
+
+def _quantize_activation_fp16(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Per-token symmetric int8 activation quantization emulated in fp16."""
+    xf = x.float()
+    scale = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+    q = torch.round(xf / scale).clamp_(-127.0, 127.0) * scale
+    return q.to(dtype)
+
+
 # ---------------------------------------------------------------------------
 # small utilities
 # ---------------------------------------------------------------------------
@@ -178,6 +211,20 @@ class GroupedGemmaRMSNorm(nn.Module):
             )
         self._scale_cache: tuple[int, torch.Tensor] | None = None
         self._scale_t_cache: tuple[int, torch.dtype, torch.Tensor] | None = None
+        self._ones_cache: tuple[int, torch.dtype, torch.Tensor] | None = None
+
+    def _ones(self, size: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        cache = self._ones_cache
+        if (
+            cache is None
+            or cache[0] != size
+            or cache[1] != dtype
+            or cache[2].device != device
+        ):
+            t = torch.ones(size, dtype=dtype, device=device)
+            self._ones_cache = (size, dtype, t)
+            return t
+        return cache[2]
 
     def _scale(self) -> torch.Tensor:
         ver = self.weight._version
@@ -196,10 +243,11 @@ class GroupedGemmaRMSNorm(nn.Module):
         gs = self.group_size
         if gs is None or gs == x.shape[-1]:
             scale = self._scale_t(x.dtype)
-            return F.rms_norm(x, (x.shape[-1],), scale, self.eps)
+            return _rms_norm_op(x, scale, self.eps)
         scale = self._scale_t(x.dtype)
         groups = x.shape[-1] // gs
-        y = F.rms_norm(x.reshape(-1, gs), (gs,), None, self.eps)
+        ones = self._ones(gs, x.dtype, x.device)
+        y = _rms_norm_op(x.reshape(-1, gs), ones, self.eps)
         y = y.reshape(*x.shape[:-1], groups, gs) * scale.view(groups, gs)
         return y.reshape(x.shape)
 
@@ -222,9 +270,10 @@ class GroupedGemmaRMSNorm(nn.Module):
         gs = self.group_size
         scale = self._scale()
         if gs is None or gs == xf.shape[-1]:
-            return F.rms_norm(xf, (xf.shape[-1],), scale, self.eps)
+            return _rms_norm_op(xf, scale, self.eps)
         groups = xf.shape[-1] // gs
-        y = F.rms_norm(xf.reshape(-1, gs), (gs,), None, self.eps)
+        ones = self._ones(gs, torch.float32, xf.device)
+        y = _rms_norm_op(xf.reshape(-1, gs), ones, self.eps)
         y = y.reshape(*xf.shape[:-1], groups, gs) * scale.view(groups, gs)
         return y.reshape(xf.shape)
 
@@ -286,7 +335,7 @@ class GatedResidual(nn.Module):
         self._fused_down_inject_ver: tuple[int, ...] | None = None
 
     def _mix_from_normed(
-        self, xn: torch.Tensor, xn_f: torch.Tensor
+        self, xn: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.use_combine:
             ver = (
@@ -316,20 +365,19 @@ class GatedResidual(nn.Module):
         else:
             lora = self.input_mix_weight_down(xn)
             injection = None
-        lora = F.silu(lora.float() / self.hc_count).to(xn.dtype)
+        lora = F.silu(lora / self.hc_count)
         gate = self.input_mix_weight_up(lora)
         t = xn.shape[0]
-        g = torch.sigmoid(gate.float()).view(t, self.hc_count, self.hidden_size)
-        xx = xn_f.view(t, self.hc_count, self.hidden_size)
-        block_input = (g * xx).sum(dim=1) / self.hc_count
-        return block_input.to(xn.dtype), injection
+        g = torch.sigmoid(gate).view(t, self.hc_count, self.hidden_size)
+        xx = xn.view(t, self.hc_count, self.hidden_size)
+        block_input = torch.mean(g * xx, dim=1)
+        return block_input, injection
 
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        xn_f = self.hc_norm.forward_fp32(hidden_states)
-        xn = xn_f.to(hidden_states.dtype)
-        block_input, injection = self._mix_from_normed(xn, xn_f)
+        xn = self.hc_norm(hidden_states)
+        block_input, injection = self._mix_from_normed(xn)
         return hidden_states, block_input, injection
 
     def combine(
@@ -339,12 +387,10 @@ class GatedResidual(nn.Module):
         injection_logits: torch.Tensor,
     ) -> torch.Tensor:
         t = hidden_states.shape[0]
-        inj = 2.0 * torch.sigmoid(
-            injection_logits.float() / self.hc_count
-        )  # [T, HC]
-        out = hidden_states.float().view(t, self.hc_count, self.hidden_size)
-        out = out + block_output.float().unsqueeze(1) * inj.unsqueeze(-1)
-        return out.flatten(-2).to(hidden_states.dtype)
+        inj = torch.sigmoid(injection_logits / self.hc_count) * 2.0  # [T, HC]
+        out = hidden_states.view(t, self.hc_count, self.hidden_size)
+        out = out + block_output.unsqueeze(1) * inj.unsqueeze(-1)
+        return out.reshape(t, self.hc_hidden_size)
 
     def combine_and_mix(
         self,
@@ -353,17 +399,12 @@ class GatedResidual(nn.Module):
         prev_injection: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         t = hidden_states.shape[0]
-        inj = 2.0 * torch.sigmoid(
-            prev_injection.float() / self.hc_count
-        )
-        combined_f = (
-            hidden_states.float().view(t, self.hc_count, self.hidden_size)
-            + prev_block_output.float().unsqueeze(1) * inj.unsqueeze(-1)
-        ).flatten(-2)
-        xn_f = self.hc_norm.forward_fp32(combined_f)
-        xn = xn_f.to(hidden_states.dtype)
-        combined = combined_f.to(hidden_states.dtype)
-        block_input, injection = self._mix_from_normed(xn, xn_f)
+        inj = torch.sigmoid(prev_injection / self.hc_count) * 2.0
+        out = hidden_states.view(t, self.hc_count, self.hidden_size)
+        out = out + prev_block_output.unsqueeze(1) * inj.unsqueeze(-1)
+        combined = out.reshape(t, self.hc_hidden_size)
+        xn = self.hc_norm(combined)
+        block_input, injection = self._mix_from_normed(xn)
         return combined, block_input, injection
 
 
@@ -569,7 +610,7 @@ class Qwen4GDN(nn.Module):
                 groups=self.qkv_local,
             )
             y = y.squeeze(0).transpose(0, 1)
-            y = F.silu(y.float()).to(x.dtype)
+            y = F.silu(y)
             if self.conv_kernel > 1:
                 state[0] = xin[-(self.conv_kernel - 1) :].clone()
             if pa:
@@ -639,9 +680,7 @@ class Qwen4GDN(nn.Module):
     ) -> torch.Tensor:
         # x is fp32 [T, HV, V]; z is [T, HV, V]; weight is [V] (plain, no +1)
         xf = x if x.dtype == torch.float32 else x.float()
-        y = F.rms_norm(
-            xf, (self.head_v_dim,), self._norm_w32(), self.eps
-        )
+        y = _rms_norm_op(xf, self._norm_w32(), self.eps)
         zf = z if z.dtype == torch.float32 else z.float()
         if self.output_gate == "sigmoid":
             y = y * torch.sigmoid(zf)
@@ -760,21 +799,29 @@ class Qwen4Attention(nn.Module):
         rotary_dim = self.rotary_dim
         if rotary_dim <= 0:
             return q, k
-        freqs = pos.float().unsqueeze(-1) * self.inv_freq.float().unsqueeze(0)
+        freqs = pos.float().unsqueeze(-1) * self.inv_freq.unsqueeze(0)
         cos = freqs.cos().unsqueeze(1)  # [T, 1, R/2]
         sin = freqs.sin().unsqueeze(1)
-
-        def rotate(t: torch.Tensor) -> torch.Tensor:
-            t_rot = t[..., :rotary_dim]
-            t_pass = t[..., rotary_dim:]
-            tf = t_rot.float()
-            t1, t2 = tf.chunk(2, dim=-1)
-            # NeoX / rotate_half RoPE: first half uses (t1*cos - t2*sin),
-            # second half uses (t2*cos + t1*sin).
-            out = torch.cat([t1 * cos - t2 * sin, t2 * cos + t1 * sin], dim=-1)
-            return torch.cat([out.to(t.dtype), t_pass], dim=-1)
-
-        return rotate(q), rotate(k)
+        q_rot = q[..., :rotary_dim]
+        k_rot = k[..., :rotary_dim]
+        q_pass = q[..., rotary_dim:]
+        k_pass = k[..., rotary_dim:]
+        # Rotate q and k together in one chain of ops (same cos/sin) to
+        # halve the per-layer launch overhead.
+        qk = torch.cat([q_rot, k_rot], dim=1)
+        qkf = qk.float()
+        t1, t2 = qkf.chunk(2, dim=-1)
+        out = torch.cat([t1 * cos - t2 * sin, t2 * cos + t1 * sin], dim=-1)
+        out = out.to(q.dtype)
+        q_rot_o, k_rot_o = out.split(
+            [q_rot.shape[1], k_rot.shape[1]], dim=1
+        )
+        if rotary_dim >= q.shape[-1]:
+            return q_rot_o, k_rot_o
+        return (
+            torch.cat([q_rot_o, q_pass], dim=-1),
+            torch.cat([k_rot_o, k_pass], dim=-1),
+        )
 
     def forward(
         self,
@@ -822,12 +869,20 @@ class Qwen4Attention(nn.Module):
             # softmax, so using the exact growing sequence length would pay a
             # compile penalty on every decode step.  Unused K/V slots are
             # masked out below.
-            need_pad = 16
-            while need_pad < need:
-                need_pad *= 2
+            decode_kv_pad = getattr(self, "decode_kv_pad", 0)
+            if q_len == 1 and decode_kv_pad > 0:
+                # Decode always uses one fixed K/V window so generation never
+                # hits a new ACLNN kernel shape at 16/32/64/... tokens.
+                need_pad = decode_kv_pad
+                while need_pad < need:
+                    need_pad *= 2
+            else:
+                need_pad = 16
+                while need_pad < need:
+                    need_pad *= 2
             state = self._kv_states.get(req)
             if state is None or comp == 0:
-                cap = max(need_pad, 64)
+                cap = max(need_pad, 64, decode_kv_pad)
                 state = [
                     torch.zeros(
                         cap,
@@ -921,25 +976,55 @@ class Experts(nn.Module):
         init: bool = False,
     ) -> None:
         super().__init__()
+        mode = os.environ.get("QWEN4_910A_EXPERTS_INT8", "0").strip().lower()
+        self.int8 = mode not in ("", "0", "false", "no", "off")
+        self.int8_act = mode in ("w8a8", "act", "w8a8_act")
+        expert_dtype = torch.int8 if self.int8 else dtype
         self.gate_up_proj = nn.Parameter(
             torch.empty(
                 num_experts,
                 2 * local_intermediate,
                 hidden_size,
-                dtype=dtype,
+                dtype=expert_dtype,
                 device=device,
-            )
+            ),
+            requires_grad=not self.int8,
         )
         self.down_proj = nn.Parameter(
             torch.empty(
                 num_experts,
                 hidden_size,
                 local_intermediate,
-                dtype=dtype,
+                dtype=expert_dtype,
                 device=device,
-            )
+            ),
+            requires_grad=not self.int8,
         )
-        if init:
+        if self.int8:
+            self.register_buffer(
+                "gate_up_scale",
+                torch.empty(
+                    num_experts,
+                    2 * local_intermediate,
+                    dtype=dtype,
+                    device=device,
+                ),
+            )
+            self.register_buffer(
+                "down_scale",
+                torch.empty(
+                    num_experts,
+                    hidden_size,
+                    dtype=dtype,
+                    device=device,
+                ),
+            )
+            if init:
+                self.gate_up_proj.zero_()
+                self.down_proj.zero_()
+                self.gate_up_scale.fill_(1.0)
+                self.down_scale.fill_(1.0)
+        elif init:
             nn.init.normal_(self.gate_up_proj, std=0.02)
             nn.init.normal_(self.down_proj, std=0.02)
 
@@ -1069,7 +1154,8 @@ class Qwen4MoE(nn.Module):
             topk_w, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
             if self.norm_topk_prob:
                 topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
-            topk_w = topk_w * self.routed_scaling_factor
+            if self.routed_scaling_factor != 1.0:
+                topk_w = topk_w * self.routed_scaling_factor
             topk_w = topk_w.to(x.dtype)
             if pa:
                 _prof_add("moe_router", time.perf_counter() - t_router)
@@ -1083,16 +1169,46 @@ class Qwen4MoE(nn.Module):
             e_flat = topk_idx.reshape(-1)  # [tc * top_k]
             x_exp = xc.unsqueeze(1).expand(tc, top_k, self.hidden_size)
             x_exp = x_exp.reshape(tc * top_k, self.hidden_size)
-            gu_w = torch.index_select(
-                self.experts.gate_up_proj, 0, e_flat
-            )  # [tc*K, 2I, H]
-            gu = torch.bmm(gu_w, x_exp.unsqueeze(-1)).squeeze(-1)
+            if self.experts.int8:
+                gu_w8 = torch.index_select(
+                    self.experts.gate_up_proj, 0, e_flat
+                )
+                gu_s = torch.index_select(
+                    self.experts.gate_up_scale, 0, e_flat
+                )
+                gu_w = gu_w8.to(x.dtype) * gu_s.unsqueeze(-1)
+                x_in = (
+                    _quantize_activation_fp16(x_exp, x.dtype)
+                    if self.experts.int8_act
+                    else x_exp
+                )
+            else:
+                gu_w = torch.index_select(
+                    self.experts.gate_up_proj, 0, e_flat
+                )  # [tc*K, 2I, H]
+                x_in = x_exp
+            gu = torch.bmm(gu_w, x_in.unsqueeze(-1)).squeeze(-1)
             g, u = gu.chunk(2, dim=-1)
-            act = F.silu(g.float()).to(x.dtype) * u
-            down_w = torch.index_select(
-                self.experts.down_proj, 0, e_flat
-            )  # [tc*K, H, I]
-            o = torch.bmm(down_w, act.unsqueeze(-1)).squeeze(-1)
+            act = F.silu(g) * u
+            if self.experts.int8:
+                down_w8 = torch.index_select(
+                    self.experts.down_proj, 0, e_flat
+                )
+                down_s = torch.index_select(
+                    self.experts.down_scale, 0, e_flat
+                )
+                down_w = down_w8.to(x.dtype) * down_s.unsqueeze(-1)
+                act_in = (
+                    _quantize_activation_fp16(act, x.dtype)
+                    if self.experts.int8_act
+                    else act
+                )
+            else:
+                down_w = torch.index_select(
+                    self.experts.down_proj, 0, e_flat
+                )  # [tc*K, H, I]
+                act_in = act
+            o = torch.bmm(down_w, act_in.unsqueeze(-1)).squeeze(-1)
             o = o.view(tc, top_k, self.hidden_size)
             acc = (o * topk_w.unsqueeze(-1)).sum(dim=1)
             if pa:
@@ -1101,8 +1217,8 @@ class Qwen4MoE(nn.Module):
             if pa:
                 t_shared = time.perf_counter()
             if self.shared_expert is not None:
-                sg = torch.sigmoid(sg_logit.float()).to(x.dtype)
-                s_act = F.silu(s_g.float()).to(x.dtype) * s_u
+                sg = torch.sigmoid(sg_logit)
+                s_act = F.silu(s_g) * s_u
                 s_out = F.linear(s_act, self.shared_expert.down_proj.weight)
                 acc = acc + s_out * sg
             if pa:
@@ -1948,6 +2064,21 @@ class Qwen4ForCausalLM(nn.Module):
         with torch.no_grad():
             dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
 
+    @staticmethod
+    def _quantize_expert_weight(
+        q_dst: torch.Tensor, s_dst: torch.Tensor, src: torch.Tensor
+    ) -> None:
+        """Per-output-channel symmetric int8 quantization of one expert weight."""
+        with torch.no_grad():
+            w = src.to(device=q_dst.device, dtype=torch.float16).float()
+            amax = w.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+            scale = amax / 127.0
+            q = torch.round(w / scale).clamp_(-127.0, 127.0).to(torch.int8)
+            q_dst.copy_(q)
+            s_dst.copy_(
+                scale.squeeze(-1).to(device=s_dst.device, dtype=s_dst.dtype)
+            )
+
     def _load_module_param(
         self, module: nn.Module, rest: str, tensor: torch.Tensor, raw_name: str, loaded: set[str]
     ) -> None:
@@ -2079,10 +2210,26 @@ class Qwen4ForCausalLM(nn.Module):
                 inter = moe.intermediate_total
                 gate = tensor[:, i0 : i0 + moe.local_intermediate, :]
                 up = tensor[:, inter + i0 : inter + i0 + moe.local_intermediate, :]
-                self._copy_param(moe.experts.gate_up_proj, torch.cat([gate, up], dim=1))
+                w = torch.cat([gate, up], dim=1)
+                if moe.experts.int8:
+                    self._quantize_expert_weight(
+                        moe.experts.gate_up_proj,
+                        moe.experts.gate_up_scale,
+                        w,
+                    )
+                else:
+                    self._copy_param(moe.experts.gate_up_proj, w)
             elif sub == "experts.down_proj":
                 i0 = rank * moe.local_intermediate
-                self._copy_param(moe.experts.down_proj, tensor[:, :, i0 : i0 + moe.local_intermediate])
+                w = tensor[:, :, i0 : i0 + moe.local_intermediate]
+                if moe.experts.int8:
+                    self._quantize_expert_weight(
+                        moe.experts.down_proj,
+                        moe.experts.down_scale,
+                        w,
+                    )
+                else:
+                    self._copy_param(moe.experts.down_proj, w)
             else:
                 raise KeyError(f"unknown MoE weight {sub}")
             loaded.add(raw_name)

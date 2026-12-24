@@ -1,5 +1,11 @@
 # Qwen4-35B-A3B on Ascend 910A — 部署方案
 
+> **2026-12-24 更新**：本文是最初的方案/显存账草稿。实际交付采用了纯
+> torch/torch_npu 模型核心 + vLLM V2 adapter，未使用上游 `qwen4_exp` 回移、
+> `--quantization ascend` 或 Engram UVA；910A 上 ACLNN int8 matmul 经实测不可用，
+> W8A8 采用 int8 权重存储 + 即时反量化/激活量化模拟。实际实现、性能和精度数据见
+> [implementation.md](implementation.md)。
+
 > 状态：初稿（2026-12-24）。Qwen4 的 vLLM 0.30 回移尚未完成；本文给出目标版本、
 > 显存账、并行策略和需要验证的点。
 

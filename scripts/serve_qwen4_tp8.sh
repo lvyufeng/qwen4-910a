@@ -10,9 +10,16 @@ HOST=${HOST:-127.0.0.1}
 TP_SIZE=${TP_SIZE:-8}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-512}
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-1}
-MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-16}
+MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-${MAX_NUM_BATCHED_TOKENS:-16}}
 GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.8}
 SERVED_NAME=${SERVED_NAME:-qwen4-35b-a3b}
+EXPERTS_INT8=${EXPERTS_INT8:-0}
+export QWEN4_910A_EXPERTS_INT8="$EXPERTS_INT8"
+EXTRA_ARGS=()
+ADDITIONAL_CONFIG=${ADDITIONAL_CONFIG:-'{"enable_cpu_binding": false}'}
+if [ -n "${ADDITIONAL_CONFIG}" ]; then
+  EXTRA_ARGS+=(--additional-config "$ADDITIONAL_CONFIG")
+fi
 
 source /data/Ascend/cann-9.2.0/set_env.sh
 source /data/Ascend/nnal/atb/set_env.sh 2>/dev/null || true
@@ -35,5 +42,6 @@ exec /data/h3fast/rt/bin/vllm serve "$MODEL" \
   --no-enable-prefix-caching \
   --gpu-memory-utilization "$GPU_MEM_UTIL" \
   --trust-remote-code \
+  "${EXTRA_ARGS[@]}" \
   --port "$PORT" \
   --host "$HOST"

@@ -15,12 +15,60 @@ bring-up configuration runs with a small batch), and can be vectorized later.
 
 from __future__ import annotations
 
+import functools
 import os
 import sys
+import time
 import types
 from typing import Any
 
 import torch
+
+
+_PROFILE_TOGGLE = "/tmp/qwen4_profile_on"
+
+
+def _wrap_prof(name: str, fn):
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not os.path.exists(_PROFILE_TOGGLE):
+            return fn(*args, **kwargs)
+        try:
+            torch.npu.synchronize()
+        except Exception:
+            pass
+        t0 = time.perf_counter()
+        r = fn(*args, **kwargs)
+        t1 = time.perf_counter()
+        try:
+            torch.npu.synchronize()
+        except Exception:
+            pass
+        t2 = time.perf_counter()
+        print(
+            f"[qwen4-rt] {name} host={(t1 - t0) * 1e3:.2f}ms total={(t2 - t0) * 1e3:.2f}ms",
+            flush=True,
+        )
+        return r
+
+    return wrapped
+
+
+def apply_temperature_torch(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+) -> None:
+    """Torch fallback for the V2 Triton temperature kernel (910A has no Triton)."""
+    idx = expanded_idx_mapping.to(torch.long)
+    safe = idx.clamp_min(0)
+    temp = temperature.to(device=logits.device, dtype=torch.float32)[safe]
+    scale = torch.where(
+        (idx >= 0) & (temp > 0) & (temp != 1.0),
+        temp,
+        torch.ones_like(temp),
+    )
+    logits.div_(scale.unsqueeze(-1))
 
 
 # ---------------------------------------------------------------------------
@@ -78,32 +126,68 @@ def gumbel_sample_torch(
             )
         return sampled
 
-    valid = idx >= 0
-    safe_idx = idx.clamp_min(0)
-    temp = temperature[safe_idx].to(torch.float32)  # [num_tokens]
-    logits_f = logits.float()
-    if apply_temperature:
-        scale = torch.where(
-            temp > 0, temp, torch.ones_like(temp)
-        ).unsqueeze(-1)
-        logits_f = logits_f / scale
-
-    greedy = logits_f.argmax(dim=-1).to(torch.int64)
-    # Gumbel-max sampling (equivalent to categorical sampling from softmax).
-    u = torch.rand_like(logits_f).clamp_min_(1e-7).clamp_max_(1.0 - 1e-7)
-    noise = -torch.log(-torch.log(u))
-    random = (logits_f + noise).argmax(dim=-1).to(torch.int64)
-    sampled = torch.where(temp == 0, greedy, random)
-    sampled = torch.where(valid, sampled, torch.zeros_like(sampled))
+    # Non-greedy sampling is done on CPU with a Gumbel-max draw seeded from
+    # (request seed, position).  This is deterministic and identical on every
+    # TP rank, which the native Triton gumbel kernel guarantees via its seed
+    # layout: an unseeded NPU RNG would sample different tokens on different
+    # ranks and corrupt the next TP forward.
+    seed_cpu = (
+        seed.detach().reshape(-1).to("cpu") if seed is not None else None
+    )
+    pos_cpu = pos.detach().reshape(-1).to("cpu") if pos is not None else None
+    logits_cpu = logits.detach().to("cpu", dtype=torch.float32)
+    sampled_list: list[int] = []
+    gen = torch.Generator(device="cpu")
+    for i in range(num_tokens):
+        req_i = int(idx_cpu[i].item())
+        if req_i < 0:
+            sampled_list.append(0)
+            continue
+        temp_i = float(temp_cpu[i].item())
+        row = logits_cpu[i]
+        if temp_i == 0:
+            tok = int(row.argmax().item())
+        else:
+            if apply_temperature:
+                row = row / temp_i
+            if seed_cpu is None or seed_cpu.numel() == 0:
+                seed_i = 0
+            elif seed_cpu.numel() == 1:
+                seed_i = int(seed_cpu[0].item())
+            else:
+                seed_i = int(
+                    seed_cpu[min(req_i, seed_cpu.numel() - 1)].item()
+                )
+            pos_i = (
+                int(pos_cpu[i].item())
+                if pos_cpu is not None and i < pos_cpu.numel()
+                else 0
+            )
+            if is_drafting:
+                pos_i += 1 << 30
+            gseed = (
+                seed_i * 0x9E3779B97F4A7C15
+                + (pos_i + 1) * 0xBF58476D1CE4E5B9
+            ) & 0xFFFFFFFFFFFFFFFF
+            gen.manual_seed(gseed & 0x7FFFFFFFFFFFFFFF)
+            u = torch.rand(
+                row.shape, generator=gen, dtype=torch.float32
+            ).clamp_(1e-7, 1.0 - 1e-7)
+            noise = -torch.log(-torch.log(u))
+            tok = int((row + noise).argmax().item())
+        sampled_list.append(tok)
+    sampled = torch.tensor(
+        sampled_list, dtype=torch.int64, device=logits.device
+    )
     if debug:
-        topv, topi = torch.topk(logits_f[0], 5)
+        topv, topi = torch.topk(logits_cpu[0], 5)
         print(
             "[qwen4-sampler] temp=%s greedy=%d random=%d chosen=%d top5=%s"
             % (
-                temp.tolist(),
-                int(greedy[0].item()),
-                int(random[0].item()),
-                int(sampled[0].item()),
+                temp_cpu.tolist(),
+                int(logits_cpu[0].argmax().item()),
+                int(sampled_list[0]),
+                int(sampled_list[0]),
                 [
                     (int(i), round(float(v), 4))
                     for i, v in zip(topi.tolist(), topv.tolist())
@@ -205,6 +289,20 @@ def prepare_pos_seq_lens_torch(
     pos: torch.Tensor,
     seq_lens: torch.Tensor,
 ) -> None:
+    num_reqs = idx_mapping.shape[0]
+    if num_reqs == 1:
+        idx = idx_mapping.to(torch.long).clamp_min(0)
+        qsl = query_start_loc.to(torch.long)
+        nc = num_computed_tokens.index_select(0, idx)[0]
+        qlen = qsl[1] - qsl[0]
+        seq_lens[0] = (nc + qlen).to(seq_lens.dtype)
+        if seq_lens.shape[0] > 1:
+            seq_lens[1:].zero_()
+        t = torch.arange(pos.shape[0], dtype=torch.long, device=pos.device)
+        active = (t >= qsl[0]) & (t < qsl[1])
+        vals = (nc + (t - qsl[0])).to(pos.dtype)
+        pos.copy_(torch.where(active, vals, pos))
+        return
     idx = [int(v) for v in idx_mapping.detach().cpu().tolist()]
     qsl = [int(v) for v in query_start_loc.detach().cpu().tolist()]
     comp = [int(v) for v in num_computed_tokens.detach().cpu().tolist()]
@@ -234,6 +332,28 @@ def combine_sampled_and_draft_tokens_torch(
     num_new_sampled_tokens: int = 1,
 ) -> torch.Tensor:
     assert num_new_sampled_tokens in (0, 1)
+    num_reqs = idx_mapping.shape[0]
+    if num_new_sampled_tokens == 1 and num_logits == num_reqs:
+        idx = idx_mapping.to(torch.long)
+        safe_idx = idx.clamp_min(0)
+        qsl = query_start_loc.to(torch.long)
+        seqs = seq_lens[:num_reqs].to(torch.long)
+        pf = prefill_len.to(torch.long).index_select(0, safe_idx)
+        logits_start = qsl[1 : num_reqs + 1] - 1
+        cond = (idx >= 0) & (seqs > pf)
+        vals = (
+            last_sampled_tokens.reshape(-1)
+            .index_select(0, safe_idx)
+            .to(input_ids.dtype)
+        )
+        rows = cond.nonzero(as_tuple=False).squeeze(-1)
+        if rows.numel() > 0:
+            input_ids.scatter_(
+                0,
+                logits_start.index_select(0, rows),
+                vals.index_select(0, rows),
+            )
+        return logits_start
     idx = [int(v) for v in idx_mapping.detach().cpu().tolist()]
     qsl = [int(v) for v in query_start_loc.detach().cpu().tolist()]
     seqs = [int(v) for v in seq_lens.detach().cpu().tolist()]
@@ -287,6 +407,60 @@ def post_update_torch(
     all_token_ids: torch.Tensor,
     total_len: torch.Tensor,
 ) -> None:
+    if sampled_tokens.ndim == 2 and sampled_tokens.shape[1] == 1:
+        num_reqs = idx_mapping.shape[0]
+        idx = idx_mapping.to(torch.long)
+        safe_idx = idx.clamp_min(0)
+        valid = idx >= 0
+        ns = num_sampled[:num_reqs].to(torch.long)
+        nr = num_rejected[:num_reqs].to(torch.long)
+        last_sampled_flat = last_sampled_tokens.reshape(-1)
+        tok = sampled_tokens[:, 0].to(last_sampled_flat.dtype)
+        write_mask = valid & (ns > 0)
+        rows = write_mask.nonzero(as_tuple=False).squeeze(-1)
+        if rows.numel() > 0:
+            r_idx = idx.index_select(0, rows)
+            r_tok = tok.index_select(0, rows)
+            last_sampled_flat.scatter_(0, r_idx, r_tok)
+            total_vals = total_len.index_select(0, r_idx).to(torch.long)
+            max_len = all_token_ids.shape[1]
+            flat_pos = r_idx * max_len + total_vals
+            all_token_ids.reshape(-1).scatter_(
+                0, flat_pos, r_tok.to(all_token_ids.dtype)
+            )
+            total_len.scatter_(
+                0,
+                r_idx,
+                (total_vals + ns.index_select(0, rows)).to(total_len.dtype),
+            )
+            if output_bin_counts is not None:
+                vocab = output_bin_counts.shape[1]
+                flat_idx = r_idx * vocab + r_tok.to(torch.long)
+                ones = torch.ones(
+                    rows.shape[0],
+                    dtype=output_bin_counts.dtype,
+                    device=output_bin_counts.device,
+                )
+                output_bin_counts.reshape(-1).index_add_(0, flat_idx, ones)
+        if query_start_loc is not None:
+            qsl = query_start_loc.to(torch.long)
+            if qsl.shape[0] >= num_reqs + 1:
+                qlen = qsl[1 : num_reqs + 1] - qsl[:num_reqs]
+            else:
+                qlen = torch.zeros_like(nr)
+        else:
+            qlen = torch.zeros_like(nr)
+        delta = qlen - nr
+        upd_mask = valid & (delta != 0)
+        urows = upd_mask.nonzero(as_tuple=False).squeeze(-1)
+        if urows.numel() > 0:
+            u_idx = idx.index_select(0, urows)
+            cur = num_computed_tokens.index_select(0, u_idx).to(torch.long)
+            new = (cur + delta.index_select(0, urows)).to(
+                num_computed_tokens.dtype
+            )
+            num_computed_tokens.scatter_(0, u_idx, new)
+        return
     idx = [int(v) for v in idx_mapping.detach().cpu().tolist()]
     ns = [int(v) for v in num_sampled.detach().cpu().tolist()]
     nr = [int(v) for v in num_rejected.detach().cpu().tolist()]
@@ -353,6 +527,25 @@ def post_update_num_computed_tokens_torch(
     num_computed_tokens: torch.Tensor,
     query_start_loc: torch.Tensor,
 ) -> None:
+    num_reqs = idx_mapping.shape[0]
+    idx = idx_mapping.to(torch.long)
+    qsl = query_start_loc.to(torch.long)
+    if qsl.shape[0] >= num_reqs + 1:
+        qlen = qsl[1 : num_reqs + 1] - qsl[:num_reqs]
+    else:
+        qlen = torch.zeros(num_reqs, dtype=torch.long, device=idx.device)
+    mask = (idx >= 0) & (qlen != 0)
+    rows = mask.nonzero(as_tuple=False).squeeze(-1)
+    if rows.numel() > 0:
+        r_idx = idx.index_select(0, rows)
+        cur = num_computed_tokens.index_select(0, r_idx).to(torch.long)
+        new = (cur + qlen.index_select(0, rows)).to(
+            num_computed_tokens.dtype
+        )
+        num_computed_tokens.scatter_(0, r_idx, new)
+        return
+    if num_reqs == 0:
+        return
     idx = [int(v) for v in idx_mapping.detach().cpu().tolist()]
     qsl = [int(v) for v in query_start_loc.detach().cpu().tolist()]
     computed = [int(v) for v in num_computed_tokens.detach().cpu().tolist()]
@@ -416,6 +609,21 @@ def gather_block_tables_torch(
     if out is None:
         out = tuple(self.input_block_tables)
     num_reqs = idx_mapping.shape[0]
+    if num_reqs_padded == 1 and num_reqs >= 1:
+        idx = idx_mapping[:1].to(torch.long)
+        valid = idx >= 0
+        safe = idx.clamp_min(0)
+        for g in range(self.num_kv_cache_groups):
+            src = self.block_tables[g].gpu
+            dst = out[g]
+            row = src.index_select(0, safe)
+            n = self.num_blocks.gpu[g].index_select(0, safe)
+            bpos = torch.arange(
+                src.shape[1], device=src.device
+            ).unsqueeze(0)
+            mask = (bpos < n.unsqueeze(1)) & valid.unsqueeze(1)
+            dst[:1].copy_(torch.where(mask, row, torch.zeros_like(row)))
+        return tuple(bt[:num_reqs_padded] for bt in out)
     idx = [int(v) for v in idx_mapping.detach().cpu().tolist()]
     for g in range(self.num_kv_cache_groups):
         src = self.block_tables[g].gpu
@@ -455,6 +663,38 @@ def compute_slot_mappings_torch(
             "910A slot mapping fallback does not support context parallelism"
         )
     num_reqs = idx_mapping.shape[0]
+    if num_reqs == 1:
+        idx = idx_mapping[:1].to(torch.long)
+        qsl = query_start_loc.to(torch.long)
+        T = num_tokens_padded
+        pos = positions[:T].to(torch.long)
+        t = torch.arange(T, device=slot_mappings.device)
+        active = (t >= qsl[0]) & (t < qsl[1]) & (idx[0] >= 0)
+        safe_pos = torch.where(active, pos, torch.zeros_like(pos))
+        pad_id = torch.full(
+            (T,), PAD_SLOT_ID, dtype=slot_mappings.dtype, device=slot_mappings.device
+        )
+        for g in range(self.num_kv_cache_groups):
+            mapping_enabled = bool(self._slot_mapping_enabled[g])
+            kbs = int(self.kernel_block_sizes[g])
+            block_table = self.block_tables[g].gpu
+            block_indices = torch.div(
+                safe_pos, kbs, rounding_mode="floor"
+            )
+            block_offsets = safe_pos - block_indices * kbs
+            row = block_table.index_select(0, idx.clamp_min(0))[0]
+            block_numbers = row.index_select(0, block_indices)
+            slot_ids = (block_numbers * kbs + block_offsets).to(
+                slot_mappings.dtype
+            )
+            if mapping_enabled:
+                vals = torch.where(active, slot_ids, pad_id)
+            else:
+                vals = pad_id
+            slot_mappings[g, :T].copy_(vals)
+            if T < slot_mappings.shape[1]:
+                slot_mappings[g, T:].fill_(PAD_SLOT_ID)
+        return slot_mappings[:, :T]
     idx = [int(v) for v in idx_mapping.detach().cpu().tolist()]
     qsl = [int(v) for v in query_start_loc.detach().cpu().tolist()]
     max_num_tokens = slot_mappings.shape[1]
@@ -511,12 +751,15 @@ def apply_sampling_patches() -> list[str]:
         patched.append("buffer_utils")
 
         # Snapshot the original functions before replacing the module attrs.
+        wrapped_fallbacks = {
+            name: _wrap_prof(name, fn) for name, fn in _FALLBACKS.items()
+        }
         originals = {
             name: getattr(_ib, name)
             for name in _FALLBACKS
             if hasattr(_ib, name)
         }
-        for name, fn in _FALLBACKS.items():
+        for name, fn in wrapped_fallbacks.items():
             if name in originals:
                 setattr(_ib, name, fn)
         # Patch modules that already did ``from ... import <name>``.
@@ -531,20 +774,26 @@ def apply_sampling_patches() -> list[str]:
                 continue
             for name, orig in originals.items():
                 if mod_dict.get(name) is orig:
-                    setattr(mod, name, _FALLBACKS[name])
+                    setattr(mod, name, wrapped_fallbacks[name])
         patched.extend(originals.keys())
     except Exception:
         pass
     try:
         from vllm.v1.worker.gpu.block_table import BlockTables
 
-        BlockTables.gather_block_tables = gather_block_tables_torch
-        BlockTables.compute_slot_mappings = compute_slot_mappings_torch
+        gather_wrapped = _wrap_prof(
+            "gather_block_tables", gather_block_tables_torch
+        )
+        slot_wrapped = _wrap_prof(
+            "compute_slot_mappings", compute_slot_mappings_torch
+        )
+        BlockTables.gather_block_tables = gather_wrapped
+        BlockTables.compute_slot_mappings = slot_wrapped
         try:
             from vllm_ascend.worker.v2.block_table import AscendBlockTables
 
-            AscendBlockTables.gather_block_tables = gather_block_tables_torch
-            AscendBlockTables.compute_slot_mappings = compute_slot_mappings_torch
+            AscendBlockTables.gather_block_tables = gather_wrapped
+            AscendBlockTables.compute_slot_mappings = slot_wrapped
         except Exception:
             pass
         patched.append("block_table")
@@ -553,16 +802,53 @@ def apply_sampling_patches() -> list[str]:
     try:
         from vllm.v1.worker.gpu.sample import gumbel, sampler
 
-        gumbel.gumbel_sample = gumbel_sample_torch
-        sampler.gumbel_sample = gumbel_sample_torch
+        gumbel_wrapped = _wrap_prof("gumbel_sample", gumbel_sample_torch)
+        gumbel.gumbel_sample = gumbel_wrapped
+        sampler.gumbel_sample = gumbel_wrapped
         patched.extend(["gumbel", "sampler"])
+    except Exception:
+        pass
+    try:
+        temp_targets = []
+        for mod_name in (
+            "vllm.v1.worker.gpu.sample.gumbel",
+            "vllm.v1.worker.gpu.sample.states",
+            "vllm_ascend.worker.v2.sample.gumbel",
+        ):
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(mod, "apply_temperature"):
+                temp_targets.append(mod)
+        originals_temp = {getattr(m, "apply_temperature") for m in temp_targets}
+        for mod in list(sys.modules.values()):
+            if mod is None:
+                continue
+            mod_name = getattr(mod, "__name__", "")
+            if not (
+                mod_name.startswith("vllm")
+                or mod_name.startswith("vllm_ascend")
+            ):
+                continue
+            f = getattr(mod, "apply_temperature", None)
+            if f is not None and (
+                f in originals_temp
+                or getattr(f, "__module__", "").startswith(
+                    "vllm_ascend.worker.v2.sample"
+                )
+            ):
+                setattr(mod, "apply_temperature", apply_temperature_torch)
+        for mod in temp_targets:
+            mod.apply_temperature = apply_temperature_torch
+        patched.append("apply_temperature")
     except Exception:
         pass
     try:
         from vllm.v1.worker.gpu.spec_decode import rejection_sampler as _rej
 
         _rej.get_num_sampled_and_rejected = (
-            get_num_sampled_and_rejected_torch
+            _wrap_prof(
+                "get_num_sampled_and_rejected",
+                get_num_sampled_and_rejected_torch,
+            )
         )
     except Exception:
         pass

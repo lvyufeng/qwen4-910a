@@ -100,6 +100,8 @@ class Qwen4AscendModelState(AscendModelState):
         return context
 
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
+        prof = os.path.exists("/tmp/qwen4_profile_on")
+        t0 = time.perf_counter()
         model_inputs = super().prepare_inputs(input_batch, req_states)
         num_reqs = input_batch.num_reqs
         num_reqs_padded = input_batch.num_reqs_after_padding
@@ -117,6 +119,15 @@ class Qwen4AscendModelState(AscendModelState):
             query_start_loc=query_start_loc,
             ngram_context=self._prepare_ngram_context(input_batch, req_states),
         )
+        if prof:
+            try:
+                torch.npu.synchronize()
+            except Exception:
+                pass
+            print(
+                f"[qwen4-rt] prepare_inputs total={(time.perf_counter() - t0) * 1e3:.2f}ms",
+                flush=True,
+            )
         return model_inputs
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
@@ -193,10 +204,22 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
         # vLLM needs an Attention layer per QSA layer to discover the KV cache
         # specs and build metadata.  We only use it for bookkeeping and compute
         # the attention ourselves in the core (dense torch attention).
+        try:
+            max_len = int(vllm_config.scheduler_config.max_model_len)
+        except Exception:
+            max_len = int(getattr(model_config, "max_model_len", 0) or 0)
+        decode_kv_pad = 0
+        if max_len > 0:
+            decode_kv_pad = 16
+            limit = min(max_len, 32768)
+            while decode_kv_pad < limit:
+                decode_kv_pad *= 2
         for layer in self.model.layers:
             if layer.self_attn is None:
                 continue
             qsa = layer.self_attn
+            if hasattr(qsa, "_kv_states"):
+                qsa.decode_kv_pad = decode_kv_pad
             attn = Attention(
                 num_heads=qsa.local_heads,
                 head_size=qsa.head_dim,
@@ -374,13 +397,20 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
         prof = os.path.exists("/tmp/qwen4_profile_on")
         t0 = time.perf_counter()
         out = super().compute_logits(hidden_states, *args, **kwargs)
+        t1 = time.perf_counter()
+        if prof:
+            try:
+                torch.npu.synchronize()
+            except Exception:
+                pass
         if prof and getattr(self.tp, "rank", 0) == 0:
             from vllm.logger import logger as vllm_logger
 
             vllm_logger.info(
-                "Qwen4Ascend compute_logits: rows=%d in %.3fs",
+                "Qwen4Ascend compute_logits: rows=%d host=%.2fms total=%.2fms",
                 int(hidden_states.shape[0]),
-                time.perf_counter() - t0,
+                (t1 - t0) * 1e3,
+                (time.perf_counter() - t0) * 1e3,
             )
         return out
 
