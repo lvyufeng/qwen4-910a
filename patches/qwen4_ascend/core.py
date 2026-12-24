@@ -1,0 +1,1784 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Torch-only Qwen4-35B-A3B text core for 910A bring-up.
+
+This is a deliberately simple, readable implementation of the Qwen4 text
+model.  It keeps all weights as plain torch parameters (explicitly sharded
+along the tensor-parallel dimension where applicable) so it can run on
+Ascend 910A without Triton or fused ACLNN kernels.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Iterable
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+
+# ---------------------------------------------------------------------------
+# small utilities
+# ---------------------------------------------------------------------------
+def cfg_get(config: Any, name: str, default: Any = None) -> Any:
+    if isinstance(config, dict):
+        return config.get(name, default)
+    return getattr(config, name, default)
+
+
+class TPContext:
+    """Tensor-parallel collectives.
+
+    For TP=1 no vLLM import is needed, which keeps the core unit tests
+    standalone.  Under vLLM the wrapper constructs this from
+    ``vllm.distributed``.
+    """
+
+    def __init__(self, size: int = 1, rank: int = 0, all_reduce_fn=None):
+        self.size = int(size)
+        self.rank = int(rank)
+        self._all_reduce_fn = all_reduce_fn
+
+    def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
+        if self.size == 1:
+            return x
+        if self._all_reduce_fn is None:
+            raise RuntimeError("tp all_reduce requested without a collective")
+        return self._all_reduce_fn(x)
+
+
+class LinearWeight(nn.Module):
+    """A bias-free Linear layer with checkpoint-compatible parameter naming."""
+
+    def __init__(
+        self,
+        out_features: int,
+        in_features: int,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+        std: float = 0.02,
+    ) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(
+            torch.empty(out_features, in_features, dtype=dtype, device=device)
+        )
+        if init:
+            nn.init.normal_(self.weight, mean=0.0, std=std)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight)
+
+
+class Conv1dWeight(nn.Module):
+    """Depthwise conv weight holder (weight only; the forward is custom)."""
+
+    def __init__(
+        self,
+        channels: int,
+        kernel_size: int,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+        std: float = 0.02,
+    ) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(
+            torch.empty(channels, 1, kernel_size, dtype=dtype, device=device)
+        )
+        if init:
+            nn.init.normal_(self.weight, mean=0.0, std=std)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # pragma: no cover
+        raise NotImplementedError("use the custom depthwise conv path")
+
+
+def grouped_gemma_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    group_size: int | None = None,
+) -> torch.Tensor:
+    """Gemma-style RMSNorm with optional grouping, computed in fp32.
+
+    ``weight`` has shape ``(hidden,)`` and is applied as ``(1 + weight)``.
+    """
+    orig_dtype = x.dtype
+    xf = x.float()
+    if group_size is None or group_size == xf.shape[-1]:
+        var = xf.pow(2).mean(dim=-1, keepdim=True)
+        y = xf * torch.rsqrt(var + eps)
+    else:
+        assert xf.shape[-1] % group_size == 0
+        g = xf.unflatten(-1, (xf.shape[-1] // group_size, group_size))
+        var = g.pow(2).mean(dim=-1, keepdim=True)
+        y = (g * torch.rsqrt(var + eps)).flatten(-2)
+    return (y * (1.0 + weight.float())).to(orig_dtype)
+
+
+class GroupedGemmaRMSNorm(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        eps: float,
+        group_size: int | None = None,
+        dtype: torch.dtype = torch.float16,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.eps = float(eps)
+        self.group_size = group_size
+        if init:
+            self.weight = nn.Parameter(
+                torch.zeros(hidden_size, dtype=dtype, device=device)
+            )
+        else:
+            self.weight = nn.Parameter(
+                torch.empty(hidden_size, dtype=dtype, device=device)
+            )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return grouped_gemma_rmsnorm(x, self.weight, self.eps, self.group_size)
+
+
+# ---------------------------------------------------------------------------
+# HyperConnection
+# ---------------------------------------------------------------------------
+class GatedResidual(nn.Module):
+    """Pure torch GatedResidual (HyperConnection) matching the Qwen4 math."""
+
+    def __init__(
+        self,
+        hc_count: int,
+        hidden_size: int,
+        hc_lowrank: int,
+        rms_norm_eps: float,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        use_combine: bool = True,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.hc_count = int(hc_count)
+        self.hidden_size = int(hidden_size)
+        self.hc_hidden_size = self.hc_count * self.hidden_size
+        self.eps = float(rms_norm_eps)
+        self.use_combine = bool(use_combine)
+        self.hc_norm = GroupedGemmaRMSNorm(
+            self.hc_hidden_size,
+            self.eps,
+            group_size=self.hidden_size,
+            dtype=dtype,
+            device=device,
+            init=init,
+        )
+        self.input_mix_weight_down = LinearWeight(
+            hc_lowrank,
+            self.hc_hidden_size,
+            dtype,
+            device,
+            init=init,
+        )
+        self.input_mix_weight_up = LinearWeight(
+            self.hc_hidden_size,
+            hc_lowrank,
+            dtype,
+            device,
+            init=init,
+        )
+        if self.use_combine:
+            self.block_inject_weight = LinearWeight(
+                self.hc_count,
+                self.hc_hidden_size,
+                dtype,
+                device,
+                init=init,
+            )
+
+    def _mix_from_normed(
+        self, xn: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        lora = self.input_mix_weight_down(xn)
+        injection = (
+            self.block_inject_weight(xn) if self.use_combine else None
+        )
+        lora = F.silu(lora.float() / self.hc_count).to(xn.dtype)
+        gate = self.input_mix_weight_up(lora)
+        t = xn.shape[0]
+        g = torch.sigmoid(gate.float()).view(t, self.hc_count, self.hidden_size)
+        xx = xn.float().view(t, self.hc_count, self.hidden_size)
+        block_input = (g * xx).sum(dim=1) / self.hc_count
+        return block_input.to(xn.dtype), injection
+
+    def mix(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        xn = self.hc_norm(hidden_states)
+        block_input, injection = self._mix_from_normed(xn)
+        return hidden_states, block_input, injection
+
+    def combine(
+        self,
+        hidden_states: torch.Tensor,
+        block_output: torch.Tensor,
+        injection_logits: torch.Tensor,
+    ) -> torch.Tensor:
+        t = hidden_states.shape[0]
+        inj = 2.0 * torch.sigmoid(
+            injection_logits.float() / self.hc_count
+        )  # [T, HC]
+        out = hidden_states.float().view(t, self.hc_count, self.hidden_size)
+        out = out + block_output.float().unsqueeze(1) * inj.unsqueeze(-1)
+        return out.flatten(-2).to(hidden_states.dtype)
+
+    def combine_and_mix(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: torch.Tensor,
+        prev_injection: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        combined = self.combine(hidden_states, prev_block_output, prev_injection)
+        xn = self.hc_norm(combined)
+        block_input, injection = self._mix_from_normed(xn)
+        return combined, block_input, injection
+
+
+# ---------------------------------------------------------------------------
+# Gated DeltaNet (linear attention)
+# ---------------------------------------------------------------------------
+class Qwen4GDN(nn.Module):
+    def __init__(
+        self,
+        config: Any,
+        tp: TPContext,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.tp = tp
+        self.hidden_size = int(cfg_get(config, "hidden_size"))
+        self.eps = float(cfg_get(config, "rms_norm_eps", 1e-6))
+        self.num_k_heads_total = int(cfg_get(config, "linear_num_key_heads"))
+        self.num_v_heads_total = int(cfg_get(config, "linear_num_value_heads"))
+        self.head_k_dim = int(cfg_get(config, "linear_key_head_dim"))
+        self.head_v_dim = int(cfg_get(config, "linear_value_head_dim"))
+        self.conv_kernel = int(cfg_get(config, "linear_conv_kernel_dim", 4))
+        assert self.num_k_heads_total % tp.size == 0
+        assert self.num_v_heads_total % tp.size == 0
+        self.local_k_heads = self.num_k_heads_total // tp.size
+        self.local_v_heads = self.num_v_heads_total // tp.size
+        assert self.local_v_heads % self.local_k_heads == 0
+        self.key_dim_total = self.num_k_heads_total * self.head_k_dim
+        self.value_dim_total = self.num_v_heads_total * self.head_v_dim
+        self.qkv_local = (
+            2 * self.local_k_heads * self.head_k_dim
+            + self.local_v_heads * self.head_v_dim
+        )
+        self.z_local = self.local_v_heads * self.head_v_dim
+        self.output_gate = str(cfg_get(config, "output_gate_type", "silu")).lower()
+        if self.output_gate == "swish":
+            self.output_gate = "silu"
+        assert self.output_gate in ("silu", "sigmoid")
+
+        self.in_proj_qkv = LinearWeight(
+            self.qkv_local, self.hidden_size, dtype, device, init=init
+        )
+        self.in_proj_z = LinearWeight(
+            self.z_local, self.hidden_size, dtype, device, init=init
+        )
+        self.in_proj_a = LinearWeight(
+            self.local_v_heads, self.hidden_size, dtype, device, init=init
+        )
+        self.in_proj_b = LinearWeight(
+            self.local_v_heads, self.hidden_size, dtype, device, init=init
+        )
+        conv_init = init
+        self.conv1d = Conv1dWeight(
+            self.qkv_local,
+            self.conv_kernel,
+            dtype,
+            device,
+            init=conv_init,
+            std=0.1,
+        )
+        self.A_log = nn.Parameter(
+            torch.empty(self.local_v_heads, dtype=torch.float32, device=device)
+        )
+        self.dt_bias = nn.Parameter(
+            torch.empty(self.local_v_heads, dtype=dtype, device=device)
+        )
+        self.norm = RMSNormGatedWeight(
+            self.head_v_dim, dtype, device, init=init
+        )
+        self.out_proj = LinearWeight(
+            self.hidden_size, self.z_local, dtype, device, init=init
+        )
+        if init:
+            nn.init.uniform_(self.A_log, -1.0, 0.0)
+            nn.init.uniform_(self.dt_bias, -1.0, 1.0)
+        self._states: dict[int, list[Any]] = {}
+
+    def reset_state(self) -> None:
+        self._states.clear()
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        qsl_cpu: list[int],
+        computed_cpu: list[int],
+    ) -> torch.Tensor:
+        t_total, hidden = x.shape
+        qkv = self.in_proj_qkv(x)
+        z = self.in_proj_z(x)
+        a = self.in_proj_a(x)
+        b = self.in_proj_b(x)
+        out = torch.zeros_like(x)
+
+        ratio = self.local_v_heads // self.local_k_heads
+        q_dim = self.local_k_heads * self.head_k_dim
+        v_dim = self.local_v_heads * self.head_v_dim
+        qk_scale = self.head_k_dim ** -0.5
+        w_conv = self.conv1d.weight.view(self.qkv_local, self.conv_kernel)
+
+        num_reqs = len(computed_cpu)
+        for req in range(num_reqs):
+            start = int(qsl_cpu[req])
+            end = int(qsl_cpu[req + 1])
+            if end <= start:
+                continue
+            comp = int(computed_cpu[req])
+            q_len = end - start
+            state = self._states.get(req)
+            if state is None or comp == 0:
+                conv_state = torch.zeros(
+                    self.conv_kernel - 1,
+                    self.qkv_local,
+                    dtype=x.dtype,
+                    device=x.device,
+                )
+                ssm = torch.zeros(
+                    self.local_v_heads,
+                    self.head_v_dim,
+                    self.head_k_dim,
+                    dtype=torch.float32,
+                    device=x.device,
+                )
+                state = [conv_state, ssm]
+                self._states[req] = state
+            conv_state, ssm = state
+
+            # causal depthwise conv over the chunk (with rolling state)
+            xin = torch.cat([conv_state, qkv[start:end]], dim=0)
+            y = torch.zeros(
+                q_len, self.qkv_local, dtype=x.dtype, device=x.device
+            )
+            for j in range(self.conv_kernel):
+                y = y + xin[j : j + q_len] * w_conv[:, j]
+            y = F.silu(y.float()).to(x.dtype)
+            if self.conv_kernel > 1:
+                state[0] = xin[-(self.conv_kernel - 1) :].clone()
+
+            q, k, v = y.split([q_dim, q_dim, v_dim], dim=-1)
+            q = q.view(q_len, self.local_k_heads, self.head_k_dim).float()
+            k = k.view(q_len, self.local_k_heads, self.head_k_dim).float()
+            v = v.view(q_len, self.local_v_heads, self.head_v_dim)
+            q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6)
+            k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+            q = q * qk_scale
+            if ratio != 1:
+                q = q.repeat_interleave(ratio, dim=1)
+                k = k.repeat_interleave(ratio, dim=1)
+
+            a_s = a[start:end].float() + self.dt_bias.float().unsqueeze(0)
+            g = (
+                -torch.exp(self.A_log.float()).unsqueeze(0)
+                * F.softplus(a_s)
+            )  # [q_len, HV]
+            beta = torch.sigmoid(b[start:end].float())
+            z_s = z[start:end].view(q_len, self.local_v_heads, self.head_v_dim)
+
+            o = torch.empty(
+                q_len,
+                self.local_v_heads,
+                self.head_v_dim,
+                dtype=torch.float32,
+                device=x.device,
+            )
+            for t in range(q_len):
+                decay = torch.exp(g[t]).view(self.local_v_heads, 1, 1)
+                ssm.mul_(decay)
+                kt = k[t]  # [HV, K]
+                vt = v[t].float()  # [HV, V]
+                proj = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
+                vhat = (vt - proj) * beta[t].unsqueeze(-1)
+                ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
+                qt = q[t]  # [HV, K]
+                o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
+
+            o_norm = self._rmsnorm_gated(o, z_s, self.norm.weight)
+            out[start:end] = F.linear(
+                o_norm.reshape(q_len, -1), self.out_proj.weight
+            )
+        return self.tp.all_reduce(out)
+
+    def _rmsnorm_gated(
+        self,
+        x: torch.Tensor,
+        z: torch.Tensor,
+        weight: torch.Tensor,
+    ) -> torch.Tensor:
+        # x is fp32 [T, HV, V]; z is [T, HV, V]; weight is [V] (plain, no +1)
+        xf = x.float()
+        var = xf.pow(2).mean(dim=-1, keepdim=True)
+        y = xf * torch.rsqrt(var + self.eps) * weight.float()
+        if self.output_gate == "sigmoid":
+            y = y * torch.sigmoid(z.float())
+        else:
+            y = y * F.silu(z.float())
+        return y.to(self.norm.weight.dtype)
+
+
+class RMSNormGatedWeight(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        if init:
+            self.weight = nn.Parameter(
+                torch.ones(hidden_size, dtype=dtype, device=device)
+            )
+        else:
+            self.weight = nn.Parameter(
+                torch.empty(hidden_size, dtype=dtype, device=device)
+            )
+
+
+# ---------------------------------------------------------------------------
+# Full attention (QSA) -- dense torch attention for 910A
+# ---------------------------------------------------------------------------
+class Qwen4Attention(nn.Module):
+    def __init__(
+        self,
+        config: Any,
+        tp: TPContext,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.tp = tp
+        self.hidden_size = int(cfg_get(config, "hidden_size"))
+        self.total_heads = int(cfg_get(config, "num_attention_heads"))
+        self.total_kv_heads = int(cfg_get(config, "num_key_value_heads"))
+        self.head_dim = int(cfg_get(config, "head_dim"))
+        assert self.total_heads % tp.size == 0
+        self.local_heads = self.total_heads // tp.size
+        self.local_kv_heads = max(1, self.total_kv_heads // tp.size)
+        self.kv_head_start = (tp.rank * self.total_kv_heads) // tp.size
+        self.eps = float(cfg_get(config, "rms_norm_eps", 1e-6))
+        self.scale = self.head_dim ** -0.5
+        partial = float(cfg_get(config, "partial_rotary_factor", 1.0))
+        rotary_dim = int(round(self.head_dim * partial))
+        if rotary_dim % 2:
+            rotary_dim -= 1
+        self.rotary_dim = rotary_dim
+        rope_params = cfg_get(config, "rope_parameters", None) or {}
+        self.rope_theta = float(
+            rope_params.get("rope_theta", cfg_get(config, "rope_theta", 1e7))
+        )
+        self.max_position_embeddings = int(
+            cfg_get(config, "max_position_embeddings", 1048576)
+        )
+
+        q_out = self.local_heads * 2 * self.head_dim
+        kv_out = self.local_kv_heads * self.head_dim
+        self.q_proj = LinearWeight(q_out, self.hidden_size, dtype, device, init=init)
+        self.k_proj = LinearWeight(kv_out, self.hidden_size, dtype, device, init=init)
+        self.v_proj = LinearWeight(kv_out, self.hidden_size, dtype, device, init=init)
+        self.o_proj = LinearWeight(
+            self.hidden_size, self.local_heads * self.head_dim, dtype, device, init=init
+        )
+        self.q_norm = GroupedGemmaRMSNorm(
+            self.head_dim, self.eps, None, dtype, device, init=init
+        )
+        self.k_norm = GroupedGemmaRMSNorm(
+            self.head_dim, self.eps, None, dtype, device, init=init
+        )
+        inv_freq = 1.0 / (
+            self.rope_theta
+            ** (
+                torch.arange(
+                    0, self.rotary_dim, 2, dtype=torch.float32, device=device
+                )
+                / max(self.rotary_dim, 1)
+            )
+        )
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._kv_states: dict[int, list[Any]] = {}
+
+    def reset_state(self) -> None:
+        self._kv_states.clear()
+
+    def _apply_rope(
+        self, q: torch.Tensor, k: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if positions.ndim == 2:
+            positions = positions[0]
+        pos = positions.to(torch.long)
+        rotary_dim = self.rotary_dim
+        if rotary_dim <= 0:
+            return q, k
+        freqs = pos.float().unsqueeze(-1) * self.inv_freq.float().unsqueeze(0)
+        cos = freqs.cos().unsqueeze(1)  # [T, 1, R/2]
+        sin = freqs.sin().unsqueeze(1)
+
+        def rotate(t: torch.Tensor) -> torch.Tensor:
+            t_rot = t[..., :rotary_dim]
+            t_pass = t[..., rotary_dim:]
+            tf = t_rot.float()
+            t1, t2 = tf.chunk(2, dim=-1)
+            rot = torch.cat([-t2, t1], dim=-1)
+            out = tf * cos + rot * sin
+            return torch.cat([out.to(t.dtype), t_pass], dim=-1)
+
+        return rotate(q), rotate(k)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        qsl_cpu: list[int],
+        computed_cpu: list[int],
+    ) -> torch.Tensor:
+        t_total, _ = x.shape
+        q_gate = self.q_proj(x).view(
+            t_total, self.local_heads, 2 * self.head_dim
+        )
+        q, gate = q_gate.chunk(2, dim=-1)
+        k = self.k_proj(x).view(t_total, self.local_kv_heads, self.head_dim)
+        v = self.v_proj(x).view(t_total, self.local_kv_heads, self.head_dim)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        q, k = self._apply_rope(q, k, positions)
+
+        out = torch.zeros(
+            t_total, self.local_heads, self.head_dim, dtype=x.dtype, device=x.device
+        )
+        gqa_ratio = self.local_heads // self.local_kv_heads
+        num_reqs = len(computed_cpu)
+        for req in range(num_reqs):
+            start = int(qsl_cpu[req])
+            end = int(qsl_cpu[req + 1])
+            if end <= start:
+                continue
+            comp = int(computed_cpu[req])
+            q_len = end - start
+            need = comp + q_len
+            state = self._kv_states.get(req)
+            if state is None or comp == 0:
+                cap = max(need, 64)
+                state = [
+                    torch.zeros(
+                        cap,
+                        self.local_kv_heads,
+                        self.head_dim,
+                        dtype=x.dtype,
+                        device=x.device,
+                    ),
+                    torch.zeros(
+                        cap,
+                        self.local_kv_heads,
+                        self.head_dim,
+                        dtype=x.dtype,
+                        device=x.device,
+                    ),
+                ]
+                self._kv_states[req] = state
+            elif state[0].shape[0] < need:
+                old_cap = state[0].shape[0]
+                cap = max(need, old_cap * 2)
+                new_k = torch.zeros(
+                    cap,
+                    self.local_kv_heads,
+                    self.head_dim,
+                    dtype=x.dtype,
+                    device=x.device,
+                )
+                new_v = torch.zeros(
+                    cap,
+                    self.local_kv_heads,
+                    self.head_dim,
+                    dtype=x.dtype,
+                    device=x.device,
+                )
+                valid = min(comp, old_cap)
+                new_k[:valid] = state[0][:valid]
+                new_v[:valid] = state[1][:valid]
+                state = [new_k, new_v]
+                self._kv_states[req] = state
+
+            kb, vb = state
+            kb[comp:need] = k[start:end]
+            vb[comp:need] = v[start:end]
+
+            k_all = kb[:need]
+            v_all = vb[:need]
+            if gqa_ratio != 1:
+                k_all = k_all.repeat_interleave(gqa_ratio, dim=1)
+                v_all = v_all.repeat_interleave(gqa_ratio, dim=1)
+            # [H, q_len, D] and [H, need, D]
+            qh = q[start:end].float().permute(1, 0, 2)
+            kh = k_all.float().permute(1, 0, 2)
+            vh = v_all.float().permute(1, 0, 2)
+            scores = torch.matmul(qh, kh.transpose(-1, -2)) * self.scale
+            if q_len > 1:
+                mask = torch.triu(
+                    torch.ones(
+                        q_len, need, dtype=torch.bool, device=x.device
+                    ),
+                    diagonal=comp + 1,
+                )
+                scores = scores.masked_fill(mask.unsqueeze(0), float("-inf"))
+            probs = torch.softmax(scores, dim=-1)
+            o = torch.matmul(probs, vh)  # [H, q_len, D]
+            out[start:end] = o.permute(1, 0, 2).to(out.dtype)
+
+        out = out * torch.sigmoid(gate.float()).to(out.dtype)
+        y = F.linear(out.reshape(t_total, -1), self.o_proj.weight)
+        return self.tp.all_reduce(y)
+
+
+# ---------------------------------------------------------------------------
+# MoE
+# ---------------------------------------------------------------------------
+class Experts(nn.Module):
+    def __init__(
+        self,
+        num_experts: int,
+        local_intermediate: int,
+        hidden_size: int,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.gate_up_proj = nn.Parameter(
+            torch.empty(
+                num_experts,
+                2 * local_intermediate,
+                hidden_size,
+                dtype=dtype,
+                device=device,
+            )
+        )
+        self.down_proj = nn.Parameter(
+            torch.empty(
+                num_experts,
+                hidden_size,
+                local_intermediate,
+                dtype=dtype,
+                device=device,
+            )
+        )
+        if init:
+            nn.init.normal_(self.gate_up_proj, std=0.02)
+            nn.init.normal_(self.down_proj, std=0.02)
+
+
+class SharedExpert(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        local_intermediate: int,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.gate_proj = LinearWeight(local_intermediate, hidden_size, dtype, device, init=init)
+        self.up_proj = LinearWeight(local_intermediate, hidden_size, dtype, device, init=init)
+        self.down_proj = LinearWeight(hidden_size, local_intermediate, dtype, device, init=init)
+
+
+class Qwen4MoE(nn.Module):
+    def __init__(
+        self,
+        config: Any,
+        tp: TPContext,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.tp = tp
+        self.hidden_size = int(cfg_get(config, "hidden_size"))
+        self.num_experts = int(cfg_get(config, "num_experts"))
+        self.top_k = int(cfg_get(config, "num_experts_per_tok"))
+        self.intermediate_total = int(cfg_get(config, "moe_intermediate_size"))
+        self.shared_intermediate_total = int(
+            cfg_get(config, "shared_expert_intermediate_size", 0)
+        )
+        assert self.intermediate_total % tp.size == 0
+        assert self.shared_intermediate_total % tp.size == 0
+        self.local_intermediate = self.intermediate_total // tp.size
+        self.local_shared_intermediate = self.shared_intermediate_total // tp.size
+        self.norm_topk_prob = bool(cfg_get(config, "norm_topk_prob", True))
+        self.routed_scaling_factor = float(
+            cfg_get(config, "routed_scaling_factor", 1.0) or 1.0
+        )
+        self.gate = LinearWeight(self.num_experts, self.hidden_size, dtype, device, init=init)
+        self.shared_expert_gate = (
+            LinearWeight(1, self.hidden_size, dtype, device, init=init)
+            if self.shared_intermediate_total > 0
+            else None
+        )
+        self.experts = Experts(
+            self.num_experts,
+            self.local_intermediate,
+            self.hidden_size,
+            dtype,
+            device,
+            init=init,
+        )
+        self.shared_expert = (
+            SharedExpert(
+                self.hidden_size,
+                self.local_shared_intermediate,
+                dtype,
+                device,
+                init=init,
+            )
+            if self.shared_intermediate_total > 0
+            else None
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        t_total = x.shape[0]
+        out = torch.zeros_like(x)
+        # Chunk tokens to bound the gathered-expert activation memory.
+        chunk = 8
+        for c0 in range(0, t_total, chunk):
+            c1 = min(c0 + chunk, t_total)
+            xc = x[c0:c1]
+            tc = c1 - c0
+            logits = F.linear(xc, self.gate.weight).float()
+            probs = torch.softmax(logits, dim=-1)
+            topk_w, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
+            if self.norm_topk_prob:
+                topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
+            topk_w = topk_w * self.routed_scaling_factor
+            topk_w = topk_w.to(x.dtype)
+
+            acc = torch.zeros(
+                tc, self.hidden_size, dtype=x.dtype, device=x.device
+            )
+            for slot in range(self.top_k):
+                e = topk_idx[:, slot]
+                gu_w = torch.index_select(
+                    self.experts.gate_up_proj, 0, e
+                )  # [tc, 2I, H]
+                gu = torch.bmm(gu_w, xc.unsqueeze(-1)).squeeze(-1)
+                g, u = gu.chunk(2, dim=-1)
+                act = F.silu(g.float()).to(x.dtype) * u
+                down_w = torch.index_select(
+                    self.experts.down_proj, 0, e
+                )  # [tc, H, I]
+                o = torch.bmm(down_w, act.unsqueeze(-1)).squeeze(-1)
+                acc = acc + o * topk_w[:, slot : slot + 1]
+
+            if self.shared_expert is not None:
+                sg = torch.sigmoid(
+                    F.linear(xc, self.shared_expert_gate.weight).float()
+                ).to(x.dtype)
+                s_g = F.linear(xc, self.shared_expert.gate_proj.weight)
+                s_u = F.linear(xc, self.shared_expert.up_proj.weight)
+                s_act = F.silu(s_g.float()).to(x.dtype) * s_u
+                s_out = F.linear(s_act, self.shared_expert.down_proj.weight)
+                acc = acc + s_out * sg
+            out[c0:c1] = acc
+
+        return self.tp.all_reduce(out)
+
+
+# ---------------------------------------------------------------------------
+# PLE / Engram (host-offloaded ngram table)
+# ---------------------------------------------------------------------------
+class PLEIngramEmbedding(nn.Module):
+    _MASK64 = (1 << 64) - 1
+    _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
+    _SPLITMIX_M1 = 0xBF58476D1CE4E5B9
+    _SPLITMIX_M2 = 0x94D049BB133111EB
+    _PLE_LAYER_PRIME = 10007
+
+    @classmethod
+    def _splitmix64(cls, value: int) -> int:
+        value = (value + cls._SPLITMIX_GAMMA) & cls._MASK64
+        value = ((value ^ (value >> 30)) * cls._SPLITMIX_M1) & cls._MASK64
+        value = ((value ^ (value >> 27)) * cls._SPLITMIX_M2) & cls._MASK64
+        return (value ^ (value >> 31)) & cls._MASK64
+
+    @staticmethod
+    def _is_prime_64(value: int) -> bool:
+        if value < 2:
+            return False
+        for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+            if value % p == 0:
+                return value == p
+        d = value - 1
+        s = 0
+        while d % 2 == 0:
+            d //= 2
+            s += 1
+        for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
+            if a % value == 0:
+                continue
+            x = pow(a, d, value)
+            if x in (1, value - 1):
+                continue
+            for _ in range(s - 1):
+                x = pow(x, 2, value)
+                if x == value - 1:
+                    break
+            else:
+                return False
+        return True
+
+    @classmethod
+    def _nth_prime_after(cls, start: int, count: int) -> int:
+        prime = int(start)
+        for _ in range(count):
+            cand = prime + 1
+            if cand <= 2:
+                prime = 2
+                continue
+            if cand % 2 == 0:
+                cand += 1
+            while not cls._is_prime_64(cand):
+                cand += 2
+            prime = cand
+        return prime
+
+    @classmethod
+    def make_layer_multipliers(
+        cls, ngram_size: int, unigram_vocab_size: int, seed: int, ple_dense_layer_id: int
+    ) -> list[int]:
+        max_mult = ((1 << 63) - 1) // max(unigram_vocab_size, 1)
+        half_bound = max(1, max_mult // 2)
+        base_seed = seed + cls._PLE_LAYER_PRIME * ple_dense_layer_id
+        out = []
+        for index in range(ngram_size):
+            value = base_seed + cls._SPLITMIX_GAMMA * (index + 1)
+            out.append(2 * (cls._splitmix64(value) % half_bound) + 1)
+        return out
+
+    @classmethod
+    def make_vocab_layout(
+        cls, ngram_vocab_size_base: int, ngram_heads: int, ple_dense_layer_id: int
+    ) -> tuple[list[int], list[int], int]:
+        sizes: list[int] = []
+        offsets: list[int] = []
+        offset = 0
+        for local_head in range(ngram_heads):
+            global_head = ple_dense_layer_id * ngram_heads + local_head
+            size = cls._nth_prime_after(ngram_vocab_size_base - 1, global_head + 1)
+            sizes.append(size)
+            offsets.append(offset)
+            offset += size
+        return sizes, offsets, offset
+
+    def __init__(
+        self,
+        config: Any,
+        ple_embed_dim: int,
+        ple_dense_layer_id: int,
+        tp: TPContext,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.tp = tp
+        self.dtype = dtype
+        self.ngram_size = int(cfg_get(config, "ngram_size"))
+        self.heads_per_ngram = int(cfg_get(config, "heads_per_ngram"))
+        self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
+        self.embedding_dim = int(ple_embed_dim)
+        assert self.embedding_dim % self.ngram_heads == 0
+        self.head_dim = self.embedding_dim // self.ngram_heads
+        self.ple_dense_layer_id = int(ple_dense_layer_id)
+        self.eos_token_id = int(cfg_get(config, "eos_token_id"))
+        self.unigram_vocab_size = int(cfg_get(config, "vocab_size"))
+        self.ngram_vocab_size_base = int(cfg_get(config, "ngram_vocab_size_base"))
+        self.divisor = int(cfg_get(config, "make_ngram_vocab_size_divisible_by"))
+        self.split_ngram_parts = int(cfg_get(config, "split_ngram_parts", 512))
+
+        multipliers = self.make_layer_multipliers(
+            self.ngram_size,
+            self.unigram_vocab_size,
+            int(cfg_get(config, "seed", 1234)),
+            self.ple_dense_layer_id,
+        )
+        sizes, offsets, total_rows = self.make_vocab_layout(
+            self.ngram_vocab_size_base,
+            self.ngram_heads,
+            self.ple_dense_layer_id,
+        )
+        self.register_buffer(
+            "layer_multipliers", torch.tensor(multipliers, dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "ngram_heads_vocab_sizes", torch.tensor(sizes, dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "ngram_heads_offsets", torch.tensor(offsets, dtype=torch.long),
+            persistent=False,
+        )
+        self.padded_vocab_size = (
+            (total_rows + self.divisor - 1) // self.divisor
+        ) * self.divisor
+        assert self.padded_vocab_size % tp.size == 0, (
+            f"padded PLE vocab {self.padded_vocab_size} not divisible by TP {tp.size}"
+        )
+        self.rows_per_rank = self.padded_vocab_size // tp.size
+        self.row_start = tp.rank * self.rows_per_rank
+        self.row_end = self.row_start + self.rows_per_rank
+        self.shard_size = (
+            self.padded_vocab_size + self.split_ngram_parts - 1
+        ) // self.split_ngram_parts
+        # Host-resident embedding table (intentionally NOT a buffer: we do not
+        # want .to(device) / .npu() to move it onto the NPU).
+        self._table: torch.Tensor | None = None
+
+    def alloc_host_table(self) -> None:
+        if self._table is None:
+            self._table = torch.zeros(
+                self.rows_per_rank, self.head_dim, dtype=self.dtype, device="cpu"
+            )
+
+    def set_host_table_from_full(self, full_table: torch.Tensor) -> None:
+        assert full_table.shape[0] == self.padded_vocab_size, (
+            full_table.shape, self.padded_vocab_size
+        )
+        self._table = full_table[self.row_start : self.row_end].to(
+            dtype=self.dtype, device="cpu"
+        ).contiguous()
+
+    def load_full_table_shard(self, shard_idx: int, shard: torch.Tensor) -> None:
+        self.alloc_host_table()
+        start = shard_idx * self.shard_size
+        rows = min(self.shard_size, self.padded_vocab_size - start)
+        assert shard.shape == (rows, self.head_dim), (
+            f"bad PLE shard {shard_idx}: {tuple(shard.shape)} vs {(rows, self.head_dim)}"
+        )
+        o_start = max(start, self.row_start)
+        o_end = min(start + rows, self.row_end)
+        if o_end <= o_start:
+            return
+        assert self._table is not None
+        self._table[o_start - self.row_start : o_end - self.row_start].copy_(
+            shard[o_start - start : o_end - start].to(dtype=self.dtype)
+        )
+
+    @staticmethod
+    def _shift_precompute(tokens: torch.Tensor, eos_token_id: int):
+        bsz, seq_len = tokens.shape
+        positions = torch.arange(seq_len, dtype=torch.long, device=tokens.device)
+        eos_positions = torch.where(
+            tokens == eos_token_id,
+            positions.unsqueeze(0).expand(bsz, -1),
+            torch.full((bsz, seq_len), -1, dtype=torch.long, device=tokens.device),
+        )
+        prev_incl = torch.cummax(eos_positions, dim=1).values
+        prev_eos = torch.cat(
+            [torch.full((bsz, 1), -1, dtype=torch.long, device=tokens.device), prev_incl[:, :-1]],
+            dim=1,
+        )
+        return positions, positions.unsqueeze(0) - prev_eos - 1
+
+    @staticmethod
+    def _shift_apply(tokens, positions, pos_in_seg, shift, eos_token_id):
+        if shift == 0:
+            return tokens
+        src = positions - shift
+        gather_idx = src.clamp_min(0).unsqueeze(0).expand(tokens.shape[0], -1)
+        shifted = tokens.gather(1, gather_idx)
+        valid = (src.unsqueeze(0) >= 0) & (pos_in_seg >= shift)
+        return torch.where(
+            valid, shifted, torch.full_like(tokens, eos_token_id)
+        )
+
+    def ngram_ids_for_request(
+        self, tokens: torch.Tensor, context: list[int]
+    ) -> torch.Tensor:
+        """Compute ngram ids for one request chunk on CPU.
+
+        ``tokens`` is int64 [q_len]; ``context`` is the last ngram_size-1 raw
+        token ids before this chunk.  Returns int64 [q_len, ngram_heads].
+        """
+        k = self.ngram_size
+        seq = torch.cat(
+            [
+                torch.tensor(context, dtype=torch.long),
+                tokens.to(dtype=torch.long, device="cpu"),
+            ]
+        ).unsqueeze(0)
+        positions, pos_in_seg = self._shift_precompute(seq, self.eos_token_id)
+        shifted = [seq]
+        for shift in range(1, k):
+            shifted.append(
+                self._shift_apply(
+                    seq, positions, pos_in_seg, shift, self.eos_token_id
+                )
+            )
+        blocks = []
+        sl = slice(k - 1, None)
+        mult = self.layer_multipliers.cpu().tolist()
+        sizes_all = self.ngram_heads_vocab_sizes.cpu().tolist()
+        offsets_all = self.ngram_heads_offsets.cpu().tolist()
+        for ngram in range(2, k + 1):
+            h0 = (ngram - 2) * self.heads_per_ngram
+            h1 = h0 + self.heads_per_ngram
+            mixed = shifted[0] * mult[0]
+            for i in range(1, ngram):
+                mixed = torch.bitwise_xor(mixed, shifted[i] * mult[i])
+            sizes = torch.tensor(sizes_all[h0:h1], dtype=torch.long).unsqueeze(0)
+            offsets = torch.tensor(offsets_all[h0:h1], dtype=torch.long).unsqueeze(0)
+            ids = torch.remainder(mixed.unsqueeze(-1), sizes) + offsets
+            blocks.append(ids[0, sl])
+        return torch.cat(blocks, dim=-1)  # [q_len, ngram_heads]
+
+    def embed_ids(self, ids: torch.Tensor, device: torch.device) -> torch.Tensor:
+        """Gather ngram ids from the host table and all-reduce across TP."""
+        if self._table is None:
+            raise RuntimeError("PLE host table was not loaded")
+        flat = ids.reshape(-1)
+        table = self._table
+        if self.tp.size == 1:
+            safe = flat.clamp(0, table.shape[0] - 1)
+            emb = table[safe]
+        else:
+            valid = (flat >= self.row_start) & (flat < self.row_end)
+            local = torch.where(
+                valid, flat - self.row_start, torch.zeros_like(flat)
+            )
+            emb = table[local]
+            emb = emb * valid.unsqueeze(-1).to(emb.dtype)
+        emb = emb.view(ids.shape[0], self.ngram_heads, self.head_dim)
+        emb = emb.reshape(ids.shape[0], self.embedding_dim)
+        emb = emb.to(device=device, dtype=self.dtype)
+        return self.tp.all_reduce(emb)
+
+    def forward(self, tokens: list[int], context: list[int]) -> torch.Tensor:
+        ids = self.ngram_ids_for_request(
+            torch.tensor(tokens, dtype=torch.long), context
+        )
+        return ids
+
+
+class Qwen4PLE(nn.Module):
+    def __init__(
+        self,
+        config: Any,
+        tp: TPContext,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        ple_dense_layer_id: int = 0,
+        layer_idx: int = 0,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.tp = tp
+        self.hidden_size = int(cfg_get(config, "hidden_size"))
+        self.hc_count = int(cfg_get(config, "hc_count"))
+        self.hc_hidden_size = self.hidden_size * self.hc_count
+        self.eps = float(cfg_get(config, "rms_norm_eps", 1e-6))
+        self.ple_embed_dim = int(cfg_get(config, "ple_embed_dim"))
+        self.conv_kernel = int(cfg_get(config, "ple_conv_kernel_size", 4))
+        self.dilation = int(cfg_get(config, "ngram_size", 3))
+        self.conv_state_len = (self.conv_kernel - 1) * self.dilation
+        self.eos_token_id = int(cfg_get(config, "eos_token_id"))
+        self.ngram_ctx_len = int(cfg_get(config, "ngram_size", 3)) - 1
+        self.ple_embedding = PLEIngramEmbedding(
+            config,
+            self.ple_embed_dim,
+            ple_dense_layer_id,
+            tp,
+            dtype,
+            device,
+            init=init,
+        )
+        self.key_proj = LinearWeight(
+            self.hc_hidden_size, self.ple_embed_dim, dtype, device, init=init
+        )
+        self.value_proj = LinearWeight(
+            self.hidden_size, self.ple_embed_dim, dtype, device, init=init
+        )
+        self.norm_key = GroupedGemmaRMSNorm(
+            self.hc_hidden_size, self.eps, group_size=self.hidden_size,
+            dtype=dtype, device=device, init=init,
+        )
+        self.norm_query = GroupedGemmaRMSNorm(
+            self.hc_hidden_size, self.eps, group_size=self.hidden_size,
+            dtype=dtype, device=device, init=init,
+        )
+        self.norm_conv = GroupedGemmaRMSNorm(
+            self.hc_hidden_size, self.eps, group_size=self.hidden_size,
+            dtype=dtype, device=device, init=init,
+        )
+        self.conv1d = Conv1dWeight(
+            self.hc_hidden_size, self.conv_kernel, dtype, device, init=init, std=0.02
+        )
+        self._conv_states: dict[int, torch.Tensor] = {}
+        self._ngram_ctx: dict[int, list[int]] = {}
+
+    def reset_state(self) -> None:
+        self._conv_states.clear()
+        self._ngram_ctx.clear()
+
+    def _apply_norm(self, norm: GroupedGemmaRMSNorm, x: torch.Tensor) -> torch.Tensor:
+        return norm(x)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        qsl_cpu: list[int],
+        computed_cpu: list[int],
+        ngram_context: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        t_total = hidden_states.shape[0]
+        ids_cpu = input_ids.detach().to("cpu", non_blocking=False).reshape(-1)
+        # Compute host embeddings per request chunk (ngram context resets at EOS).
+        emb_chunks = []
+        for req in range(len(computed_cpu)):
+            start = int(qsl_cpu[req])
+            end = int(qsl_cpu[req + 1])
+            q_len = end - start
+            if q_len <= 0:
+                emb_chunks.append(None)
+                continue
+            comp = int(computed_cpu[req])
+            if comp == 0:
+                ctx = [self.eos_token_id] * self.ngram_ctx_len
+            else:
+                ctx = self._ngram_ctx.get(req)
+                if ctx is None:
+                    if ngram_context is not None and req < ngram_context.shape[0]:
+                        ctx = ngram_context[req].detach().to("cpu").tolist()
+                        ctx = [int(x) for x in ctx]
+                        if len(ctx) < self.ngram_ctx_len:
+                            ctx = [self.eos_token_id] * (
+                                self.ngram_ctx_len - len(ctx)
+                            ) + ctx
+                        ctx = ctx[-self.ngram_ctx_len :]
+                    else:
+                        ctx = [self.eos_token_id] * self.ngram_ctx_len
+            tokens = ids_cpu[start:end].tolist()
+            ngram_ids = self.ple_embedding.ngram_ids_for_request(
+                torch.tensor(tokens, dtype=torch.long), ctx
+            )
+            seq_ctx = (ctx + tokens)[-self.ngram_ctx_len :]
+            self._ngram_ctx[req] = seq_ctx
+            emb_chunks.append(
+                (start, end, self.ple_embedding.embed_ids(ngram_ids, hidden_states.device))
+            )
+        emb = torch.zeros(
+            t_total, self.ple_embed_dim, dtype=hidden_states.dtype, device=hidden_states.device
+        )
+        for chunk in emb_chunks:
+            if chunk is None:
+                continue
+            start, end, e = chunk
+            emb[start:end] = e
+
+        key = self.key_proj(emb)
+        value = self.value_proj(emb)
+        key = key.view(t_total, self.hc_count, self.hidden_size)
+        query = hidden_states.view(t_total, self.hc_count, self.hidden_size)
+        key = self.norm_key(key.reshape(t_total, self.hc_hidden_size)).view(
+            t_total, self.hc_count, self.hidden_size
+        )
+        query = self.norm_query(
+            query.reshape(t_total, self.hc_hidden_size)
+        ).view(t_total, self.hc_count, self.hidden_size)
+        gate = (key.float() * query.float()).sum(dim=-1, keepdim=True) / math.sqrt(
+            self.hidden_size
+        )
+        gate = torch.sigmoid(
+            torch.sign(gate) * gate.abs().clamp_min(1e-6).sqrt()
+        ).to(hidden_states.dtype)
+        gated_value = gate * value.unsqueeze(-2)  # [T, HC, H]
+        norm_flat = self.norm_conv(
+            gated_value.reshape(t_total, self.hc_hidden_size)
+        )  # [T, HC*H]
+        conv_out = torch.zeros_like(norm_flat)
+        w_conv = self.conv1d.weight.view(self.hc_hidden_size, self.conv_kernel)
+        for req in range(len(computed_cpu)):
+            start = int(qsl_cpu[req])
+            end = int(qsl_cpu[req + 1])
+            q_len = end - start
+            if q_len <= 0:
+                continue
+            comp = int(computed_cpu[req])
+            if comp == 0 or req not in self._conv_states:
+                state = torch.zeros(
+                    self.conv_state_len, self.hc_hidden_size,
+                    dtype=hidden_states.dtype, device=hidden_states.device,
+                )
+            else:
+                state = self._conv_states[req]
+            xin = torch.cat([state, norm_flat[start:end]], dim=0)
+            y = torch.zeros(
+                q_len, self.hc_hidden_size,
+                dtype=hidden_states.dtype, device=hidden_states.device,
+            )
+            for j in range(self.conv_kernel):
+                off = j * self.dilation
+                y = y + xin[off : off + q_len] * w_conv[:, j]
+            conv_out[start:end] = F.silu(y.float()).to(hidden_states.dtype)
+            if self.conv_state_len > 0:
+                self._conv_states[req] = xin[-self.conv_state_len :].clone()
+        return gated_value.reshape(t_total, self.hc_hidden_size) + conv_out
+
+
+# ---------------------------------------------------------------------------
+# Decoder layer / text model / causal LM
+# ---------------------------------------------------------------------------
+class Qwen4DecoderLayer(nn.Module):
+    def __init__(
+        self,
+        config: Any,
+        layer_idx: int,
+        tp: TPContext,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.layer_idx = int(layer_idx)
+        self.layer_type = str(cfg_get(config, "layer_types")[layer_idx])
+        self.hidden_size = int(cfg_get(config, "hidden_size"))
+        self.hc_count = int(cfg_get(config, "hc_count"))
+        self.hc_lowrank = int(cfg_get(config, "hc_lowrank"))
+        self.eps = float(cfg_get(config, "rms_norm_eps", 1e-6))
+        ple_layer_ids = [int(x) for x in (cfg_get(config, "ple_layer_ids", []) or [])]
+        ple_ids_sorted = sorted(set(ple_layer_ids))
+        self.ple = None
+        if (self.layer_idx + 1) in ple_ids_sorted:
+            ple_dense_layer_id = ple_ids_sorted.index(self.layer_idx + 1)
+            self.ple = Qwen4PLE(
+                config,
+                tp,
+                dtype,
+                device,
+                ple_dense_layer_id=ple_dense_layer_id,
+                layer_idx=self.layer_idx,
+                init=init,
+            )
+        if self.layer_type == "linear_attention":
+            self.linear_attn = Qwen4GDN(config, tp, dtype, device, init=init)
+            self.self_attn = None
+        elif self.layer_type == "full_attention":
+            self.self_attn = Qwen4Attention(config, tp, dtype, device, init=init)
+            self.linear_attn = None
+        else:
+            raise ValueError(f"unknown layer_type {self.layer_type}")
+        # Qwen4 has MoE on every layer.  Keep the config-driven decision to
+        # match the reference model.
+        num_experts = int(cfg_get(config, "num_experts", 0) or 0)
+        mlp_only = list(cfg_get(config, "mlp_only_layers", []) or [])
+        sparse_step = int(cfg_get(config, "decoder_sparse_step", 1) or 1)
+        is_moe = (
+            self.layer_idx not in mlp_only
+            and num_experts > 0
+            and (self.layer_idx + 1) % sparse_step == 0
+        )
+        assert is_moe, "dense Qwen4 layers are not supported by this bring-up core"
+        self.mlp = Qwen4MoE(config, tp, dtype, device, init=init)
+        self.attn_hyper_connection = GatedResidual(
+            self.hc_count,
+            self.hidden_size,
+            self.hc_lowrank,
+            self.eps,
+            dtype,
+            device,
+            use_combine=True,
+            init=init,
+        )
+        self.mlp_hyper_connection = GatedResidual(
+            self.hc_count,
+            self.hidden_size,
+            self.hc_lowrank,
+            self.eps,
+            dtype,
+            device,
+            use_combine=True,
+            init=init,
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: torch.Tensor | None,
+        prev_injection: torch.Tensor | None,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        qsl_cpu: list[int],
+        computed_cpu: list[int],
+        ngram_context: torch.Tensor | None = None,
+    ):
+        attn_hc = self.attn_hyper_connection
+        if self.ple is not None:
+            if prev_block_output is not None and prev_injection is not None:
+                hidden_states = attn_hc.combine(
+                    hidden_states, prev_block_output, prev_injection
+                )
+                prev_block_output = prev_injection = None
+            if input_ids is None:
+                raise RuntimeError("PLE layer requires input_ids")
+            hidden_states = hidden_states + self.ple(
+                hidden_states,
+                input_ids,
+                qsl_cpu,
+                computed_cpu,
+                ngram_context=ngram_context,
+            )
+        if prev_block_output is not None and prev_injection is not None:
+            hidden_states, block_input, injection = attn_hc.combine_and_mix(
+                hidden_states, prev_block_output, prev_injection
+            )
+        else:
+            hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+
+        if self.layer_type == "linear_attention":
+            attn_out = self.linear_attn(block_input, qsl_cpu, computed_cpu)
+        else:
+            attn_out = self.self_attn(block_input, positions, qsl_cpu, computed_cpu)
+
+        mlp_hc = self.mlp_hyper_connection
+        hidden_states, block_input, injection = mlp_hc.combine_and_mix(
+            hidden_states, attn_out, injection
+        )
+        mlp_out = self.mlp(block_input)
+        return hidden_states, mlp_out, injection
+
+
+class Qwen4TextModel(nn.Module):
+    def __init__(
+        self,
+        config: Any,
+        tp: TPContext,
+        dtype: torch.dtype,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.tp = tp
+        self.hidden_size = int(cfg_get(config, "hidden_size"))
+        self.hc_count = int(cfg_get(config, "hc_count"))
+        self.vocab_size = int(cfg_get(config, "vocab_size"))
+        self.num_layers = int(cfg_get(config, "num_hidden_layers"))
+        self.embed_tokens = nn.Embedding(
+            self.vocab_size, self.hidden_size, dtype=dtype, device=device
+        )
+        if init:
+            nn.init.normal_(self.embed_tokens.weight, std=0.02)
+        self.layers = nn.ModuleList(
+            [
+                Qwen4DecoderLayer(
+                    config, i, tp, dtype, device, init=init
+                )
+                for i in range(self.num_layers)
+            ]
+        )
+        self.hyper_connection_mixer = GatedResidual(
+            self.hc_count,
+            self.hidden_size,
+            int(cfg_get(config, "hc_lowrank")),
+            float(cfg_get(config, "rms_norm_eps", 1e-6)),
+            dtype,
+            device,
+            use_combine=False,
+            init=init,
+        )
+        # Track the per-layer headcount for loader convenience.
+        self.num_layers = self.num_layers
+
+    def reset_state(self) -> None:
+        for layer in self.layers:
+            if layer.linear_attn is not None:
+                layer.linear_attn.reset_state()
+            if layer.self_attn is not None:
+                layer.self_attn.reset_state()
+            if layer.ple is not None:
+                layer.ple.reset_state()
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: Any = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        qsl_cpu: list[int] | None = None,
+        computed_cpu: list[int] | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if qsl_cpu is None or computed_cpu is None:
+            raise RuntimeError(
+                "Qwen4TextModel requires CPU request metadata (qsl_cpu, computed_cpu)"
+            )
+        if inputs_embeds is not None:
+            hidden_states = inputs_embeds
+        else:
+            if input_ids is None:
+                raise ValueError("input_ids or inputs_embeds is required")
+            hidden_states = self.embed_input_ids(input_ids)
+        hidden_states = hidden_states.repeat(1, self.hc_count)
+        block_output = None
+        injection = None
+        for layer in self.layers:
+            hidden_states, block_output, injection = layer(
+                hidden_states=hidden_states,
+                prev_block_output=block_output,
+                prev_injection=injection,
+                positions=positions,
+                input_ids=input_ids,
+                qsl_cpu=qsl_cpu,
+                computed_cpu=computed_cpu,
+                ngram_context=ngram_context,
+            )
+        mixer = self.hyper_connection_mixer
+        if block_output is not None and injection is not None:
+            _, sample_hidden_states, _ = mixer.combine_and_mix(
+                hidden_states, block_output, injection
+            )
+        else:
+            _, sample_hidden_states, _ = mixer.mix(hidden_states)
+        return sample_hidden_states
+
+
+class Qwen4ForCausalLM(nn.Module):
+    """Standalone causal LM wrapper around Qwen4TextModel (full weights)."""
+
+    def __init__(
+        self,
+        config: Any,
+        tp: TPContext | None = None,
+        dtype: torch.dtype = torch.float16,
+        device: torch.device | None = None,
+        init: bool = False,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.tp = tp or TPContext()
+        self.hidden_size = int(cfg_get(config, "hidden_size"))
+        self.vocab_size = int(cfg_get(config, "vocab_size"))
+        self.model = Qwen4TextModel(
+            config, self.tp, dtype, device, init=init
+        )
+        self.lm_head = LinearWeight(
+            self.vocab_size, self.hidden_size, dtype, device, init=init
+        )
+
+    def reset_state(self) -> None:
+        self.model.reset_state()
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.model.embed_input_ids(input_ids)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: Any = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        qsl_cpu: list[int] | None = None,
+        computed_cpu: list[int] | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        return self.model(
+            input_ids=input_ids,
+            positions=positions,
+            intermediate_tensors=intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+            query_start_loc=query_start_loc,
+            ngram_context=ngram_context,
+            qsl_cpu=qsl_cpu,
+            computed_cpu=computed_cpu,
+            **kwargs,
+        )
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return F.linear(hidden_states, self.lm_head.weight).float()
+
+    # ---- full checkpoint loading (used for tests and by the vLLM wrapper) ----
+    def load_full_state_dict(
+        self, state_dict: dict[str, torch.Tensor], verbose: bool = False
+    ) -> set[str]:
+        loaded: set[str] = set()
+        skipped: dict[str, int] = {}
+        for raw_name, tensor in state_dict.items():
+            name = raw_name
+            if name.startswith("model.language_model."):
+                name = "model." + name[len("model.language_model.") :]
+            if (
+                name.startswith("mtp.")
+                or name.startswith("visual.")
+                or ".indexer." in name
+                or name.startswith("model.visual.")
+            ):
+                skipped["ignored_aux"] = skipped.get("ignored_aux", 0) + 1
+                continue
+            if name == "lm_head.weight":
+                self._copy_param(self.lm_head.weight, tensor)
+                loaded.add(raw_name)
+                continue
+            if name == "model.embed_tokens.weight":
+                self._copy_param(self.model.embed_tokens.weight, tensor)
+                loaded.add(raw_name)
+                continue
+            if name.startswith("model.hyper_connection_mixer."):
+                rest = name[len("model.hyper_connection_mixer.") :]
+                self._load_module_param(self.model.hyper_connection_mixer, rest, tensor, raw_name, loaded)
+                continue
+            if name.startswith("model.layers."):
+                parts = name.split(".", 3)
+                # model.layers.<idx>.<rest>
+                idx = int(parts[2])
+                rest = parts[3]
+                layer = self.model.layers[idx]
+                self._load_layer_param(layer, rest, tensor, raw_name, loaded)
+                continue
+            skipped["unknown"] = skipped.get("unknown", 0) + 1
+            if verbose and skipped["unknown"] <= 10:
+                print(f"[qwen4-core] skipped unknown weight {raw_name}")
+        if verbose:
+            print(
+                f"[qwen4-core] loaded {len(loaded)} tensors; "
+                f"skipped={skipped}"
+            )
+        return loaded
+
+    @staticmethod
+    def _copy_param(dst: torch.Tensor, src: torch.Tensor) -> None:
+        with torch.no_grad():
+            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+
+    def _load_module_param(
+        self, module: nn.Module, rest: str, tensor: torch.Tensor, raw_name: str, loaded: set[str]
+    ) -> None:
+        obj: Any = module
+        parts = rest.split(".")
+        for p in parts[:-1]:
+            obj = getattr(obj, p)
+        param = getattr(obj, parts[-1])
+        if isinstance(param, nn.Parameter):
+            self._copy_param(param, tensor)
+        elif isinstance(param, torch.Tensor):
+            with torch.no_grad():
+                param.copy_(tensor.to(device=param.device, dtype=param.dtype))
+        else:
+            raise AttributeError(f"{rest} is not a tensor on {module.__class__.__name__}")
+        loaded.add(raw_name)
+
+    def _load_layer_param(
+        self,
+        layer: Qwen4DecoderLayer,
+        rest: str,
+        tensor: torch.Tensor,
+        raw_name: str,
+        loaded: set[str],
+    ) -> None:
+        tp = self.tp
+        hidden = layer.hidden_size
+        if rest.startswith(("attn_hyper_connection.", "mlp_hyper_connection.")):
+            mod_name, sub = rest.split(".", 1)
+            mod = getattr(layer, mod_name)
+            self._load_module_param(mod, sub, tensor, raw_name, loaded)
+            return
+        if rest.startswith("linear_attn."):
+            gdn = layer.linear_attn
+            assert gdn is not None
+            sub = rest[len("linear_attn.") :]
+            if sub == "A_log":
+                self._copy_param(gdn.A_log, tensor[gdn.tp.rank * gdn.local_v_heads : (gdn.tp.rank + 1) * gdn.local_v_heads])
+            elif sub == "dt_bias":
+                self._copy_param(gdn.dt_bias, tensor[gdn.tp.rank * gdn.local_v_heads : (gdn.tp.rank + 1) * gdn.local_v_heads])
+            elif sub == "conv1d.weight":
+                q0 = gdn.tp.rank * gdn.local_k_heads * gdn.head_k_dim
+                q1 = q0 + gdn.local_k_heads * gdn.head_k_dim
+                k0 = gdn.key_dim_total + gdn.tp.rank * gdn.local_k_heads * gdn.head_k_dim
+                k1 = k0 + gdn.local_k_heads * gdn.head_k_dim
+                v0 = 2 * gdn.key_dim_total + gdn.tp.rank * gdn.local_v_heads * gdn.head_v_dim
+                v1 = v0 + gdn.local_v_heads * gdn.head_v_dim
+                local = torch.cat([tensor[q0:q1], tensor[k0:k1], tensor[v0:v1]], dim=0)
+                self._copy_param(gdn.conv1d.weight, local)
+            elif sub == "in_proj_qkv.weight":
+                q0 = gdn.tp.rank * gdn.local_k_heads * gdn.head_k_dim
+                q1 = q0 + gdn.local_k_heads * gdn.head_k_dim
+                k0 = gdn.key_dim_total + gdn.tp.rank * gdn.local_k_heads * gdn.head_k_dim
+                k1 = k0 + gdn.local_k_heads * gdn.head_k_dim
+                v0 = 2 * gdn.key_dim_total + gdn.tp.rank * gdn.local_v_heads * gdn.head_v_dim
+                v1 = v0 + gdn.local_v_heads * gdn.head_v_dim
+                self._copy_param(gdn.in_proj_qkv.weight, torch.cat([tensor[q0:q1], tensor[k0:k1], tensor[v0:v1]], dim=0))
+            elif sub == "in_proj_z.weight":
+                v0 = gdn.tp.rank * gdn.local_v_heads * gdn.head_v_dim
+                v1 = v0 + gdn.local_v_heads * gdn.head_v_dim
+                self._copy_param(gdn.in_proj_z.weight, tensor[v0:v1])
+            elif sub == "in_proj_a.weight":
+                r0 = gdn.tp.rank * gdn.local_v_heads
+                self._copy_param(gdn.in_proj_a.weight, tensor[r0 : r0 + gdn.local_v_heads])
+            elif sub == "in_proj_b.weight":
+                r0 = gdn.tp.rank * gdn.local_v_heads
+                self._copy_param(gdn.in_proj_b.weight, tensor[r0 : r0 + gdn.local_v_heads])
+            elif sub == "norm.weight":
+                self._copy_param(gdn.norm.weight, tensor)
+            elif sub == "out_proj.weight":
+                c0 = gdn.tp.rank * gdn.local_v_heads * gdn.head_v_dim
+                c1 = c0 + gdn.local_v_heads * gdn.head_v_dim
+                self._copy_param(gdn.out_proj.weight, tensor[:, c0:c1])
+            else:
+                raise KeyError(f"unknown GDN weight {sub}")
+            loaded.add(raw_name)
+            return
+        if rest.startswith("self_attn."):
+            qsa = layer.self_attn
+            assert qsa is not None
+            sub = rest[len("self_attn.") :]
+            if sub.startswith("indexer."):
+                loaded.add(raw_name)
+                return
+            if sub == "q_proj.weight":
+                r0 = qsa.tp.rank * qsa.local_heads * 2 * qsa.head_dim
+                r1 = r0 + qsa.local_heads * 2 * qsa.head_dim
+                self._copy_param(qsa.q_proj.weight, tensor[r0:r1])
+            elif sub == "k_proj.weight":
+                r0 = qsa.kv_head_start * qsa.head_dim
+                r1 = r0 + qsa.local_kv_heads * qsa.head_dim
+                self._copy_param(qsa.k_proj.weight, tensor[r0:r1])
+            elif sub == "v_proj.weight":
+                r0 = qsa.kv_head_start * qsa.head_dim
+                r1 = r0 + qsa.local_kv_heads * qsa.head_dim
+                self._copy_param(qsa.v_proj.weight, tensor[r0:r1])
+            elif sub == "o_proj.weight":
+                c0 = qsa.tp.rank * qsa.local_heads * qsa.head_dim
+                c1 = c0 + qsa.local_heads * qsa.head_dim
+                self._copy_param(qsa.o_proj.weight, tensor[:, c0:c1])
+            elif sub == "q_norm.weight":
+                self._copy_param(qsa.q_norm.weight, tensor)
+            elif sub == "k_norm.weight":
+                self._copy_param(qsa.k_norm.weight, tensor)
+            else:
+                raise KeyError(f"unknown QSA weight {sub}")
+            loaded.add(raw_name)
+            return
+        if rest.startswith("mlp."):
+            moe = layer.mlp
+            sub = rest[len("mlp.") :]
+            rank = moe.tp.rank
+            if sub == "gate.weight":
+                self._copy_param(moe.gate.weight, tensor)
+            elif sub == "shared_expert_gate.weight":
+                self._copy_param(moe.shared_expert_gate.weight, tensor)
+            elif sub == "shared_expert.gate_proj.weight":
+                i0 = rank * moe.local_shared_intermediate
+                self._copy_param(moe.shared_expert.gate_proj.weight, tensor[i0 : i0 + moe.local_shared_intermediate])
+            elif sub == "shared_expert.up_proj.weight":
+                i0 = rank * moe.local_shared_intermediate
+                self._copy_param(moe.shared_expert.up_proj.weight, tensor[i0 : i0 + moe.local_shared_intermediate])
+            elif sub == "shared_expert.down_proj.weight":
+                i0 = rank * moe.local_shared_intermediate
+                self._copy_param(moe.shared_expert.down_proj.weight, tensor[:, i0 : i0 + moe.local_shared_intermediate])
+            elif sub == "experts.gate_up_proj":
+                assert tensor.ndim == 3
+                i0 = rank * moe.local_intermediate
+                inter = moe.intermediate_total
+                gate = tensor[:, i0 : i0 + moe.local_intermediate, :]
+                up = tensor[:, inter + i0 : inter + i0 + moe.local_intermediate, :]
+                self._copy_param(moe.experts.gate_up_proj, torch.cat([gate, up], dim=1))
+            elif sub == "experts.down_proj":
+                i0 = rank * moe.local_intermediate
+                self._copy_param(moe.experts.down_proj, tensor[:, :, i0 : i0 + moe.local_intermediate])
+            else:
+                raise KeyError(f"unknown MoE weight {sub}")
+            loaded.add(raw_name)
+            return
+        if rest.startswith("ple."):
+            ple = layer.ple
+            assert ple is not None
+            sub = rest[len("ple.") :]
+            if sub.startswith("ple_embedding."):
+                emb = ple.ple_embedding
+                sub2 = sub[len("ple_embedding.") :]
+                if sub2.startswith("ngram_embedding.shard_"):
+                    shard_idx = int(sub2[len("ngram_embedding.shard_") : -len(".weight")])
+                    emb.load_full_table_shard(shard_idx, tensor)
+                    loaded.add(raw_name)
+                    return
+                if sub2 == "ngram_embedding.weight":
+                    emb.set_host_table_from_full(tensor)
+                    loaded.add(raw_name)
+                    return
+                if sub2 == "layer_multipliers":
+                    with torch.no_grad():
+                        emb.layer_multipliers.copy_(tensor.to(device=emb.layer_multipliers.device, dtype=emb.layer_multipliers.dtype))
+                    loaded.add(raw_name)
+                    return
+                if sub2 == "ngram_heads_vocab_sizes":
+                    with torch.no_grad():
+                        emb.ngram_heads_vocab_sizes.copy_(tensor.to(device=emb.ngram_heads_vocab_sizes.device, dtype=emb.ngram_heads_vocab_sizes.dtype))
+                    loaded.add(raw_name)
+                    return
+                if sub2 == "ngram_heads_offsets":
+                    with torch.no_grad():
+                        emb.ngram_heads_offsets.copy_(tensor.to(device=emb.ngram_heads_offsets.device, dtype=emb.ngram_heads_offsets.dtype))
+                    loaded.add(raw_name)
+                    return
+                raise KeyError(f"unknown PLE embedding weight {sub2}")
+            if sub == "conv1d.weight":
+                self._copy_param(ple.conv1d.weight, tensor)
+            elif sub == "key_proj.weight":
+                self._copy_param(ple.key_proj.weight, tensor)
+            elif sub == "value_proj.weight":
+                self._copy_param(ple.value_proj.weight, tensor)
+            elif sub == "norm_conv.weight":
+                self._copy_param(ple.norm_conv.weight, tensor)
+            elif sub == "norm_key.weight":
+                self._copy_param(ple.norm_key.weight, tensor)
+            elif sub == "norm_query.weight":
+                self._copy_param(ple.norm_query.weight, tensor)
+            else:
+                raise KeyError(f"unknown PLE weight {sub}")
+            loaded.add(raw_name)
+            return
+        raise KeyError(f"unknown layer weight {rest}")
+
+
+__all__ = [
+    "TPContext",
+    "Qwen4ForCausalLM",
+    "Qwen4TextModel",
+    "Qwen4DecoderLayer",
+    "Qwen4GDN",
+    "Qwen4Attention",
+    "Qwen4MoE",
+    "Qwen4PLE",
+    "GatedResidual",
+    "GroupedGemmaRMSNorm",
+]
