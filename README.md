@@ -4,9 +4,10 @@
 **Qwen4-35B-A3B** 的 vLLM-Ascend 0.30 回移、纯 torch/torch_npu 模型核心、
 采样 fallback、int8 路由专家与部署脚本。
 
-> **状态：已跑通并完成真机实测（2026-12-24）。**
-> FP16 TP8、FP16 TP4×2、int8 路由专家 TP4×2 均已在本机验证；完整实测数据、
-> 优化细节、W8A8 硬件探测结论和已知限制见
+> **状态：已跑通并完成真机实测（2026-12-24，MTP/图捕获更新于 2026-12-25）。**
+> FP16 TP8、FP16 TP4×2、int8 路由专家 TP4×2、MTP 投机解码 + 手工
+> `aclmdlRI` 图捕获均已在本机验证；完整实测数据、优化细节、W8A8 硬件探测结论
+> 和已知限制见
 > [docs/implementation.md](docs/implementation.md)。
 
 ## 关键结论
@@ -21,9 +22,16 @@
   PLE/Engram host 表），通过 `Qwen4AscendForCausalLM` 注册进 vLLM V2 runner。
 - **PLE/Engram**：41GB 的 `ple_embedding` 表按 TP rank 切分常驻 host CPU
   （TP8 每 rank 约 5.12GiB，TP4 约 10.24GiB），每步只把命中的 ngram 行搬入 HBM。
+- **MTP + 手工图捕获（2026-12-25）**：加载 1 层 `mtp.*` draft 权重（与 target
+  共享 embed / lm_head），用纯 torch 拒绝采样器做投机验证。由于 910A 不支持
+  ACLGraph / `aclmdlRICaptureBegin`，改用 `aclmdlRIBuildBegin` +
+  `aclmdlRIBindStream` + `aclmdlRIExecuteAsync` 手工建图：target 固定
+  `T=k+1` 验证图（k=1 时 T=2，带 GDN/PLE 回滚快照与 QSA KV 行写入），draft
+  固定 `T=2`（k=2 时 `T=3` + `T=1` 共享 KV）图；每 2 层一个 RI，共 21 个 chunk，
+  HCCL all-reduce 走裸 `HcclAllReduce`。`serve_qwen4_tp8.sh` 默认开启 MTP。
 - **2D Full Mesh**：8 卡是 2 行 × 4 列；TP4×2 让每个副本占一行 4 卡（0-3 / 4-7），
   all-reduce 留在行内 HCCS，跨行只做 DP。
-- **性能（真机实测，greedy 流式）**：
+- **性能（旧基线，非 MTP，greedy 流式）**：
   - FP16 TP8：暖 TTFT ~0.30–0.32s，TPOT ~0.25s（约 3.9–4.0 tok/s）。
   - FP16 TP4×2：单副本 TPOT ~0.25s；两副本并发聚合吞吐 **~7.25 tok/s**；
     每卡权重 **19.13GiB**。
@@ -31,6 +39,17 @@
     可用 KV 空间 4.71→11.99GiB；TPOT ~0.30s（模拟 W8A8 比 FP16 慢约 17%）；
     两副本混合并发（A=FP16，B=w8a8）聚合吞吐 **6.56 tok/s**（另一轮 7.25 tok/s，
     存在波动）。
+- **MTP + 图捕获性能（2026-12-25，TP8，greedy，`max_tokens=32`，单请求）**：
+  - 端到端 **22.0–23.3 tok/s**（32 token / 1.38–1.42 s）；流式暖 TTFT
+    **0.40–0.45 s**，decode 段 **约 31 tok/s**（k=1）。
+  - 16 token 暖请求 wall **0.94 s**（旧非 MTP eager 约 4 s）；首次含图捕获/编译
+    的冷请求约 **90 s**，之后暖请求稳定。
+  - 相对 MTP eager（约 5.3 tok/s）提升约 **5–6×**，相对旧非 MTP 基线（约
+    3.9–4.0 tok/s）提升约 **6×**；**尚未达到单路 >100 tok/s（<10 ms/token）**，
+    主要瓶颈是 target 图 35 ms/step（910A 上 40 层 MoE/线性 + QSA fp32 attention）
+    以及约 20 ms/step 的 host dispatch；TBE/TIK flash attention 原型尚未集成
+    （legacy launcher 在 model RI 捕获下 replay 报 MTE 无效 GM 地址）。详见
+    [docs/implementation.md](docs/implementation.md#36-mtp-投机解码与手工图捕获2026-12-25)。
 - **W8A8 硬件限制**：实测 910A + CANN 9.2 上
   `npu_quant_matmul` / `npu_trans_quant_param` / `npu_weight_quant_batchmatmul`
   均返回 ACLNN error（361001/161001），`torch._int_mm` 回退 CPU。
@@ -51,8 +70,11 @@ python scripts/prepare_qwen4_text_config.py \
 # 2) 把补丁装进 vLLM site-packages 并注册模型
 python scripts/install_qwen4_vllm.py
 
-# 3) 单实例 FP16 TP8
+# 3) 单实例 FP16 TP8（默认开启 MTP k=1 + target/draft 图捕获）
 bash scripts/serve_qwen4_tp8.sh > /data/qwen4_real_serve.log 2>&1 &
+#    关闭 MTP：SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh
+#    关闭 MTP 图（保留 MTP eager）：QWEN4_SPEC_GRAPH=0 QWEN4_DRAFT_GRAPH=0 ...
+#    试 k=2：NUM_SPEC_TOKENS=2 bash scripts/serve_qwen4_tp8.sh
 
 # 4) TP4 × 2 副本（每行 4 卡，端口 18000 / 18001）
 #    默认两副本均为 FP16
@@ -87,6 +109,10 @@ qwen4-910a/
 ├── patches/
 │   ├── qwen4_ascend/
 │   │   ├── core.py           # Qwen4 文本核心（GDN/QSA/MoE/HC/PLE）
+│   │   ├── mtp_model.py      # MTP draft 模型 + vLLM MTP adapter
+│   │   ├── graph_decode.py   # 手工 aclmdlRI 图执行器（T=1 target 图）
+│   │   ├── graph_decode_spec.py # MTP target/draft 固定 T 验证图
+│   │   ├── ngram_state.py    # 投机解码 host token 历史 / ngram context
 │   │   ├── vllm_model.py     # vLLM V2 adapter（bucket padding、logits）
 │   │   └── sampling_fallback.py  # V2 sampler torch fallback + fast paths
 │   └── README.md
@@ -97,6 +123,7 @@ qwen4-910a/
 │   ├── serve_qwen4_tp4x2.sh
 │   ├── bench_qwen4.py
 │   ├── probe_quant_ops.py    # 910A int8 算子探测
+│   ├── test_graph_decode_tiny.py / test_spec_graph_tiny.py  # 图捕获 parity 测试
 │   └── ...（其他探针/基准脚本）
 ├── tests/
 │   ├── test_core.py          # CPU 参考实现与原模型对拍
@@ -116,6 +143,7 @@ qwen4-910a/
 | `scripts/serve_qwen4_tp8.sh` | FP16 TP8 单实例 | ✅ 已实测 |
 | `scripts/serve_qwen4_tp4x2.sh` | TP4×2 两副本（可配 FP16 / int8 专家） | ✅ 已实测 |
 | int8 路由专家 | W8A16 权重存储 + `w8a8` 激活量化模拟 | ✅ 已实现并实测 |
+| MTP 投机解码 + 手工图捕获 | k=1 默认开启；target/draft 固定 T 图；k=2 已实测 | ✅ 已实现并实测（距 100 tok/s 目标仍有差距） |
 | `docs/implementation.md` | 实测性能/精度/限制/复现命令 | ✅ 已发布 |
 | `patches/README.md` | 补丁说明 | ✅ 已更新 |
 | 910A 镜像说明 | 参考 `docker/Dockerfile` + 构建/校验/运行时说明 | 📄 已提供（镜像本身未在本会话构建/推送） |
@@ -131,9 +159,15 @@ qwen4-910a/
   尚未补 torch fallback。
 - **QSA decode 固定 KV pad** 由 `max_model_len` 决定（512 配置下为 512）；
   增大上下文长度需评估 QSA 状态显存与 decode attention 开销。
-- **无 graph capture**：910A 当前驱动/固件下 `torch.npu.NPUGraph` 捕获失败，全部 eager。
+- **手工图捕获而非 ACLGraph**：910A 驱动/固件下 `aclmdlRICaptureBegin` /
+  `torch.npu.NPUGraph` 均失败；已改为 `aclmdlRIBuildBegin` 手工建图（见上）。
+  首次请求建图+新 shape 编译约 90 s；图按固定 batch/长度特化。
 - **`MAX_NUM_SEQS=1`** 为当前基线；多并发请求未做系统优化。
-- **仅文本主干**：MTP/vision 权重加载时跳过。
+- **MTP 下的 greedy 分叉**：MTP + 图路径下，同一 prompt 重复运行仍可能输出
+  "France is not London" / "Germany is Berlin…" 等不同分支（概率约 30–50%，
+  与目标模型近 tie 非确定性及 PLE ngram context/回滚有关，尚未完全定位）；
+  对结果确定性敏感的场景建议关闭 MTP 或设置 `temperature=0` 并接受分支波动。
+- **仅文本主干**：vision 权重仍跳过；MTP 权重已加载。
 
 完整说明见 [docs/implementation.md](docs/implementation.md#4-已知限制与后续方向)。
 

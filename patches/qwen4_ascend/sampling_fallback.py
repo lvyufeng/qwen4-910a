@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - standalone test import
 
 
 _PROFILE_TOGGLE = "/tmp/qwen4_profile_on"
+_PENALTY_BIN_TRACKING = False
 
 
 def _wrap_prof(name: str, fn):
@@ -224,6 +225,46 @@ def get_num_sampled_and_rejected_torch(
     return ns.to(dtype), nr.to(dtype)
 
 
+def update_draft_inputs_torch(
+    draft_tokens: torch.Tensor,
+    current_draft_step: torch.Tensor,
+    hidden_states: torch.Tensor,
+    output_draft_tokens: torch.Tensor,
+    next_input_hidden_states: torch.Tensor,
+    input_buffers: Any,
+    sample_src_positions: torch.Tensor,
+    num_reqs: int,
+    max_model_len: int,
+    num_speculative_steps: int,
+    advance_draft_positions: bool = True,
+) -> None:
+    """Pure-torch replacement for vLLM's multi-step draft update kernel.
+
+    The 310P helper this used to delegate to ignores the ``current_draft_step``
+    tensor and relies on a side-channel that only its own callers populate, so
+    for ``num_speculative_steps > 1`` every step overwrote draft column 0 and
+    left columns >= 1 at zero.  Read the small device scalar here instead.
+    """
+    if torch.is_tensor(current_draft_step):
+        step = int(current_draft_step.reshape(-1)[0].item())
+    else:
+        step = int(current_draft_step)
+    tokens = draft_tokens[:num_reqs]
+    output_draft_tokens[:num_reqs, step].copy_(tokens)
+    if step >= num_speculative_steps - 1:
+        return
+    sample_src_positions[:num_reqs].add_(1)
+    input_buffers.input_ids[:num_reqs].copy_(tokens)
+    next_input_hidden_states[:num_reqs].copy_(hidden_states[:num_reqs])
+    if advance_draft_positions:
+        pos = input_buffers.positions[:num_reqs]
+        pos.add_(1)
+        pos.clamp_max_(max_model_len - 1)
+        seq = input_buffers.seq_lens[:num_reqs]
+        seq.add_(1)
+        seq.clamp_max_(max_model_len)
+
+
 def rejection_sample_torch(
     target_logits: torch.Tensor,
     draft_logits: torch.Tensor | None,
@@ -271,6 +312,7 @@ def rejection_sample_torch(
             flush=True,
         )
     device = target_logits.device
+    t_prof0 = time.perf_counter() if os.path.exists("/tmp/qwen4_profile_on") else 0.0
     sampled = torch.full(
         (num_reqs, num_speculative_steps + 1),
         -1,
@@ -291,6 +333,7 @@ def rejection_sample_torch(
     ]
     pos_cpu = [int(v) for v in pos.detach().to("cpu").tolist()]
     draft_cpu = [int(v) for v in draft_sampled.detach().to("cpu").tolist()]
+    t_prof1 = time.perf_counter() if t_prof0 else 0.0
 
     # Greedy rows only need argmax; compute the whole matrix on device once.
     greedy_needed = any(
@@ -301,6 +344,7 @@ def rejection_sample_torch(
         if greedy_needed
         else None
     )
+    t_prof2 = time.perf_counter() if t_prof0 else 0.0
 
     out_rows: list[list[int]] = []
     counts: list[int] = []
@@ -430,6 +474,13 @@ def rejection_sample_torch(
         out_rows, dtype=draft_sampled.dtype, device=device
     )
     num_sampled = torch.tensor(counts, dtype=torch.int32, device=device)
+    if t_prof0 and os.environ.get("RANK", "0") == "0":
+        print(
+            f"[qwen4-spec-prof] reject meta_d2h={(t_prof1-t_prof0)*1e3:.2f}ms "
+            f"argmax={(t_prof2-t_prof1)*1e3:.2f}ms "
+            f"loop={(time.perf_counter()-t_prof2)*1e3:.2f}ms",
+            flush=True,
+        )
     if os.environ.get("QWEN4_MTP_DEBUG", "0") not in ("0", "false", "False"):
         print(
             f"[qwen4-mtp] rejection done counts={counts}",
@@ -560,19 +611,20 @@ def combine_sampled_and_draft_tokens_torch(
         pf = prefill_len.to(torch.long).index_select(0, safe_idx)
         logits_start = qsl[1 : num_reqs + 1] - 1
         cond = (idx >= 0) & (seqs > pf)
-        vals = (
-            last_sampled_tokens.reshape(-1)
-            .index_select(0, safe_idx)
-            .to(input_ids.dtype)
-        )
-        rows = cond.nonzero(as_tuple=False).squeeze(-1)
-        if rows.numel() > 0:
-            input_ids.scatter_(
-                0,
-                logits_start.index_select(0, rows),
-                vals.index_select(0, rows),
+        valid = (logits_start >= 0) & (logits_start < input_ids.shape[0])
+        if bool(valid.all().item()):
+            vals = (
+                last_sampled_tokens.reshape(-1)
+                .index_select(0, safe_idx)
+                .to(input_ids.dtype)
             )
-        return logits_start
+            # Avoid device ``nonzero`` and keep the update asynchronous.
+            old = input_ids.index_select(0, logits_start)
+            new_vals = torch.where(cond, vals, old.to(vals.dtype)).to(
+                input_ids.dtype
+            )
+            input_ids.scatter_(0, logits_start, new_vals)
+            return logits_start
     idx = [int(v) for v in idx_mapping.detach().cpu().tolist()]
     qsl = [int(v) for v in query_start_loc.detach().cpu().tolist()]
     seqs = [int(v) for v in seq_lens.detach().cpu().tolist()]
@@ -626,144 +678,73 @@ def post_update_torch(
     all_token_ids: torch.Tensor,
     total_len: torch.Tensor,
 ) -> None:
-    if sampled_tokens.ndim == 2 and sampled_tokens.shape[1] == 1:
-        num_reqs = idx_mapping.shape[0]
-        idx = idx_mapping.to(torch.long)
-        safe_idx = idx.clamp_min(0)
-        valid = idx >= 0
-        ns = num_sampled[:num_reqs].to(torch.long)
-        nr = num_rejected[:num_reqs].to(torch.long)
-        last_sampled_flat = last_sampled_tokens.reshape(-1)
-        tok = sampled_tokens[:, 0].to(last_sampled_flat.dtype)
-        write_mask = valid & (ns > 0)
-        rows = write_mask.nonzero(as_tuple=False).squeeze(-1)
-        if rows.numel() > 0:
-            r_idx = idx.index_select(0, rows)
-            r_tok = tok.index_select(0, rows)
-            last_sampled_flat.scatter_(0, r_idx, r_tok)
-            total_vals = total_len.index_select(0, r_idx).to(torch.long)
-            max_len = all_token_ids.shape[1]
-            flat_pos = r_idx * max_len + total_vals
-            all_token_ids.reshape(-1).scatter_(
-                0, flat_pos, r_tok.to(all_token_ids.dtype)
-            )
-            total_len.scatter_(
-                0,
-                r_idx,
-                (total_vals + ns.index_select(0, rows)).to(total_len.dtype),
-            )
-            if output_bin_counts is not None:
-                vocab = output_bin_counts.shape[1]
-                flat_idx = r_idx * vocab + r_tok.to(torch.long)
-                ones = torch.ones(
-                    rows.shape[0],
-                    dtype=output_bin_counts.dtype,
-                    device=output_bin_counts.device,
-                )
-                output_bin_counts.reshape(-1).index_add_(0, flat_idx, ones)
-        if query_start_loc is not None:
-            qsl = query_start_loc.to(torch.long)
-            if qsl.shape[0] >= num_reqs + 1:
-                qlen = qsl[1 : num_reqs + 1] - qsl[:num_reqs]
-            else:
-                qlen = torch.zeros_like(nr)
-        else:
-            qlen = torch.zeros_like(nr)
-        delta = qlen - nr
-        upd_mask = valid & (delta != 0)
-        urows = upd_mask.nonzero(as_tuple=False).squeeze(-1)
-        if urows.numel() > 0:
-            u_idx = idx.index_select(0, urows)
-            cur = num_computed_tokens.index_select(0, u_idx).to(torch.long)
-            new = (cur + delta.index_select(0, urows)).to(
-                num_computed_tokens.dtype
-            )
-            num_computed_tokens.scatter_(0, u_idx, new)
-        return
-    # Speculative decode path: sampled_tokens is [num_reqs, num_spec_steps + 1].
-    # Keep this fully vectorized on device -- the old Python loop did several
-    # D2H syncs per decode step, which dominated the MTP step time.
+    # Fast host-side bookkeeping without device ``nonzero`` calls: on 910A a
+    # single ``nonzero`` + ``numel`` costs ~5ms of host exposure, so the
+    # previous vectorized implementation spent ~21ms per speculative step.
     num_reqs = idx_mapping.shape[0]
     if sampled_tokens.ndim != 2:
         sampled_tokens = sampled_tokens.reshape(num_reqs, -1)
-    max_sampled = sampled_tokens.shape[1]
     device = idx_mapping.device
-
-    idx = idx_mapping.to(torch.long)
-    safe_idx = idx.clamp_min(0)
-    valid = idx >= 0
-    ns = num_sampled[:num_reqs].to(torch.long).clamp_min(0)
-    nr = num_rejected[:num_reqs].to(torch.long)
-
+    idx_list = [int(v) for v in idx_mapping.detach().to("cpu").tolist()]
+    ns_list = [
+        int(v)
+        for v in num_sampled[:num_reqs].detach().to("cpu").tolist()
+    ]
     last_sampled_flat = last_sampled_tokens.reshape(-1)
-    old_total = total_len.index_select(0, safe_idx).to(torch.long)
     max_len = all_token_ids.shape[1]
     flat_all = all_token_ids.reshape(-1)
-    row_ids = torch.arange(num_reqs, dtype=torch.long, device=device)
-
-    for j in range(max_sampled):
-        write_mask = valid & (ns > j)
-        rows = write_mask.nonzero(as_tuple=False).squeeze(-1)
-        if rows.numel() == 0:
-            continue
-        r_idx = idx.index_select(0, rows)
-        toks = sampled_tokens[rows, j].to(all_token_ids.dtype)
-        flat_pos = (
-            r_idx * max_len + old_total.index_select(0, rows) + j
-        ).to(torch.long)
-        flat_all.scatter_(0, flat_pos, toks)
-        if output_bin_counts is not None:
-            vocab = output_bin_counts.shape[1]
-            ones = torch.ones(
-                rows.numel(),
-                dtype=output_bin_counts.dtype,
-                device=output_bin_counts.device,
-            )
-            flat_idx = r_idx * vocab + toks.to(torch.long)
-            output_bin_counts.reshape(-1).index_add_(0, flat_idx, ones)
-
-    if os.path.exists("/tmp/qwen4_dbg_ctx"):
-        print(
-            "[qwen4-post] ns=%s nr=%s old_total=%s sampled=%s"
-            % (
-                ns.detach().cpu().tolist(),
-                nr.detach().cpu().tolist(),
-                old_total.detach().cpu().tolist(),
-                sampled_tokens.detach().cpu().tolist(),
-            ),
-            flush=True,
+    flat_bins = None
+    vocab = 0
+    ones = None
+    if output_bin_counts is not None:
+        vocab = output_bin_counts.shape[1]
+        flat_bins = output_bin_counts.reshape(-1)
+        ones = torch.ones(
+            1,
+            dtype=output_bin_counts.dtype,
+            device=output_bin_counts.device,
         )
+    qsl = query_start_loc.to(torch.long) if query_start_loc is not None else None
+    # PenaltiesState always allocates [max_num_reqs, vocab] int32 output bin
+    # counts, and ``index_add_`` on that buffer costs ~9ms per sampled token on
+    # 910A even when only one row is touched.  If no request has ever used
+    # repetition/frequency/presence penalties, tracking the counts is a no-op.
+    global _PENALTY_BIN_TRACKING
+    if flat_bins is not None and not _PENALTY_BIN_TRACKING:
+        flat_bins = None
 
-    write_mask = valid & (ns > 0)
-    rows = write_mask.nonzero(as_tuple=False).squeeze(-1)
-    if rows.numel() > 0:
-        r_idx = idx.index_select(0, rows)
-        last_col = (ns.index_select(0, rows) - 1).clamp_min(0)
-        last_tok = sampled_tokens[rows, last_col].to(last_sampled_flat.dtype)
-        last_sampled_flat.scatter_(0, r_idx, last_tok)
-        new_total = (
-            old_total.index_select(0, rows) + ns.index_select(0, rows)
-        ).to(total_len.dtype)
-        total_len.scatter_(0, r_idx, new_total)
-
-    if query_start_loc is not None:
-        qsl = query_start_loc.to(torch.long)
-        if qsl.shape[0] >= num_reqs + 1:
-            qlen = qsl[1 : num_reqs + 1] - qsl[:num_reqs]
+    for b in range(num_reqs):
+        r = idx_list[b]
+        if r < 0:
+            continue
+        r_t = idx_mapping[b : b + 1].to(torch.long)
+        cnt = ns_list[b]
+        if cnt > 0:
+            old_total = total_len.index_select(0, r_t).to(torch.long)
+            for j in range(cnt):
+                tok = sampled_tokens[b : b + 1, j].to(all_token_ids.dtype)
+                flat_pos = (r_t * max_len + old_total + j).to(torch.long)
+                flat_all.scatter_(0, flat_pos, tok)
+                if flat_bins is not None:
+                    flat_idx = (
+                        r_t * vocab
+                        + sampled_tokens[b : b + 1, j].to(torch.long)
+                    ).to(torch.long)
+                    flat_bins.index_add_(0, flat_idx, ones)
+            last_tok = sampled_tokens[b : b + 1, cnt - 1].to(
+                last_sampled_flat.dtype
+            )
+            last_sampled_flat.scatter_(0, r_t, last_tok)
+            new_total = (old_total + cnt).to(total_len.dtype)
+            total_len.scatter_(0, r_t, new_total)
+        if qsl is not None and qsl.shape[0] >= num_reqs + 1:
+            qlen = (qsl[b + 1] - qsl[b]).reshape(1)
         else:
-            qlen = torch.zeros(num_reqs, dtype=torch.long, device=device)
-    else:
-        qlen = torch.zeros(num_reqs, dtype=torch.long, device=device)
-    delta = qlen - nr
-    upd_mask = valid & (delta != 0)
-    urows = upd_mask.nonzero(as_tuple=False).squeeze(-1)
-    if urows.numel() > 0:
-        u_idx = idx.index_select(0, urows)
-        cur = num_computed_tokens.index_select(0, u_idx).to(torch.long)
-        new = (
-            cur + delta.index_select(0, urows)
-        ).to(num_computed_tokens.dtype)
-        num_computed_tokens.scatter_(0, u_idx, new)
+            qlen = torch.zeros(1, dtype=torch.long, device=device)
+        nr_b = num_rejected[b : b + 1].to(torch.long)
+        cur = num_computed_tokens.index_select(0, r_t).to(torch.long)
+        new_c = (cur + qlen - nr_b).to(num_computed_tokens.dtype)
+        num_computed_tokens.scatter_(0, r_t, new_c)
 
 
 def post_update_num_computed_tokens_torch(
@@ -1121,7 +1102,6 @@ def apply_sampling_patches() -> list[str]:
         from vllm_ascend._310p.worker.v2.spec_utils import (
             prepare_decode_inputs_cpu,
             prepare_prefill_inputs_cpu,
-            update_draft_inputs_cpu,
         )
         from vllm.v1.worker.gpu.spec_decode.autoregressive import (
             speculator as _ar_spec,
@@ -1135,11 +1115,33 @@ def apply_sampling_patches() -> list[str]:
         )
         if hasattr(_ar_spec, "update_draft_inputs"):
             _ar_spec.update_draft_inputs = _wrap_prof(
-                "update_draft_inputs", update_draft_inputs_cpu
+                "update_draft_inputs", update_draft_inputs_torch
             )
         patched.append("spec_decode_helpers")
         print(f"[qwen4-rt] patched={patched}", flush=True)
     except Exception:
         import traceback
         traceback.print_exc()
+    try:
+        # Track whether any request ever enables token penalties; only then
+        # does post_update need to maintain PenaltiesState.output_bin_counts
+        # (a ~9ms/token NPU index_add_ even for a single row).
+        from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
+
+        if not getattr(PenaltiesState, "_qwen4_penalty_wrapped", False):
+            _orig_add = PenaltiesState.add_request
+
+            def _add_request(self, req_idx, sampling_params):
+                global _PENALTY_BIN_TRACKING
+                _orig_add(self, req_idx, sampling_params)
+                try:
+                    if bool(self.use_penalty[req_idx]):
+                        _PENALTY_BIN_TRACKING = True
+                except Exception:
+                    _PENALTY_BIN_TRACKING = True
+
+            PenaltiesState.add_request = _add_request
+            PenaltiesState._qwen4_penalty_wrapped = True
+    except Exception:
+        pass
     return patched

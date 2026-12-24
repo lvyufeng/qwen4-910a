@@ -33,7 +33,12 @@ from .core import (
     TPContext,
     cfg_get,
 )
-from .ngram_state import get_history, set_history
+from .ngram_state import (
+    get_history,
+    get_last_ctx,
+    set_history,
+    set_last_ctx,
+)
 from .sampling_fallback import apply_sampling_patches
 
 apply_sampling_patches()
@@ -127,6 +132,7 @@ class Qwen4AscendModelState(AscendModelState):
                     need_fallback = True
                     break
             if not need_fallback:
+                set_last_ctx(hist_rows)
                 ctx = torch.tensor(hist_rows, dtype=context.dtype)
                 context[:num_reqs].copy_(ctx.to(context.device))
                 return context
@@ -281,6 +287,15 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
             spec_config is not None
             and getattr(spec_config, "method", None) == "mtp"
         )
+        self._mtp_num_spec_tokens = 0
+        if self._mtp_enabled:
+            try:
+                self._mtp_num_spec_tokens = int(
+                    getattr(spec_config, "num_speculative_tokens", 1) or 1
+                )
+            except Exception:
+                self._mtp_num_spec_tokens = 1
+        self._spec_T = self._mtp_num_spec_tokens + 1
         if self._mtp_enabled:
             # The current custom graph runner is specialized for a single
             # decode token.  MTP verifies multiple tokens per target step, so
@@ -302,6 +317,13 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
             )
         else:
             self._mtp_hidden_buffer = None
+        self._spec_graph_enabled = bool(
+            self._mtp_enabled
+            and os.environ.get("QWEN4_SPEC_GRAPH", "1")
+            not in ("", "0", "false", "False")
+        )
+        self._spec_graph_runner = None
+        self._spec_graph_needs_sync = True
         self._graph_runner = None
         self._graph_needs_sync = True
         self._decode_kv_pad = 0
@@ -442,6 +464,9 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
                     flush=True,
                 )
             return super().forward(*args, **kwargs)
+        spec_out = self._maybe_spec_graph(kwargs)
+        if spec_out is not None:
+            return spec_out
         graph_out = self._maybe_graph_decode(kwargs)
         if graph_out is not None:
             return graph_out
@@ -511,6 +536,8 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
                 f"target.forward done T={num_tokens} out={tuple(out.shape)} "
                 f"dt={time.perf_counter()-t0:.2f}s"
             )
+        if self._spec_graph_enabled:
+            self._spec_graph_needs_sync = True
         if self._graph_decode_enabled:
             # An eager step (prefill / chunked prefill / single-token prompt)
             # updated the eager state dictionaries; resync them into the graph
@@ -539,6 +566,7 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
     def reset_state(self):
         super().reset_state()
         self._graph_needs_sync = True
+        self._spec_graph_needs_sync = True
 
     def get_mtp_target_hidden_states(self):
         return self._mtp_hidden_buffer
@@ -623,6 +651,91 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
             comp,
             ngram_context=kwargs.get("ngram_context"),
         )
+
+    def _maybe_spec_graph(self, kwargs):
+        if not self._spec_graph_enabled:
+            return None
+        input_ids = kwargs.get("input_ids")
+        qsl_cpu = kwargs.get("qsl_cpu")
+        computed_cpu = kwargs.get("computed_cpu")
+        if (
+            input_ids is None
+            or qsl_cpu is None
+            or computed_cpu is None
+        ):
+            return None
+        T_expected = int(self._spec_T)
+        if (
+            len(computed_cpu) != 1
+            or len(qsl_cpu) != 2
+            or qsl_cpu[0] != 0
+            or qsl_cpu[1] != T_expected
+            or int(input_ids.numel()) != T_expected
+        ):
+            return None
+        comp = int(computed_cpu[0])
+        if comp <= 0:
+            return None
+        if self._spec_graph_runner is None:
+            from .graph_decode_spec import SpecTargetGraphRunner
+
+            pad = int(self._decode_kv_pad or 0)
+            if pad <= 0:
+                pad = 512
+            self._spec_graph_runner = SpecTargetGraphRunner(
+                self, self._bucket_device, decode_kv_pad=pad, T=T_expected
+            )
+            self._spec_graph_needs_sync = True
+            print(
+                f"[qwen4-spec-graph] target runner created pad={pad} "
+                f"T={T_expected}",
+                flush=True,
+            )
+        if self._spec_graph_needs_sync:
+            self._spec_graph_runner.mark_eager()
+            self._spec_graph_needs_sync = False
+        prof = os.path.exists("/tmp/qwen4_profile_on")
+        t_prof = time.perf_counter()
+        tokens = [
+            int(v) for v in input_ids.detach().to("cpu").tolist()
+        ]
+        t_tok = time.perf_counter()
+        ctx_list = None
+        ng = kwargs.get("ngram_context")
+        last_ctx = get_last_ctx()
+        if last_ctx is not None and len(last_ctx) > 0:
+            ctx_list = list(last_ctx[0])
+        elif ng is not None and int(ng.numel()) > 0:
+            ctx_list = [
+                int(v) for v in ng.reshape(-1).detach().to("cpu").tolist()
+            ]
+        t_ctx = time.perf_counter()
+        out = self._spec_graph_runner.replay(tokens, comp, ctx_list)
+        t_replay = time.perf_counter()
+        if self._mtp_hidden_buffer is not None:
+            multi = self._spec_graph_runner._out_multi
+            rows = min(
+                int(out.shape[0]),
+                int(multi.shape[0]),
+                int(self._mtp_hidden_buffer.shape[0]),
+            )
+            self._mtp_hidden_buffer[:rows].copy_(multi[:rows])
+        if prof and getattr(self.tp, "rank", 0) == 0:
+            print(
+                f"[qwen4-spec-prof] target tokens_d2h={(t_tok-t_prof)*1e3:.2f}ms "
+                f"ctx={(t_ctx-t_tok)*1e3:.2f}ms "
+                f"replay={(t_replay-t_ctx)*1e3:.2f}ms "
+                f"mtp_copy={(time.perf_counter()-t_replay)*1e3:.2f}ms",
+                flush=True,
+            )
+        if not getattr(self, "_spec_graph_logged", False):
+            self._spec_graph_logged = True
+            print(
+                f"[qwen4-spec-graph] first graph decode comp={comp} "
+                f"tokens={tokens}",
+                flush=True,
+            )
+        return out
 
     def compute_logits(self, hidden_states, *args, **kwargs):
         prof = os.path.exists("/tmp/qwen4_profile_on")

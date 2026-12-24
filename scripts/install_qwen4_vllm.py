@@ -64,6 +64,7 @@ def install(site_packages: Path | None = None, dry_run: bool = False) -> None:
         "mtp_model.py",
         "ngram_state.py",
         "graph_decode.py",
+        "graph_decode_spec.py",
         "sampling_fallback.py",
     ):
         shutil.copy2(src / name, dst / name)

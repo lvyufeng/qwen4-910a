@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Sequence
 
 _HISTORY: dict[int, list[int]] = {}
+_LAST_CTX: list[list[int]] | None = None
 
 
 def set_history(req_state_idx: int, tokens: Sequence[int]) -> None:
@@ -31,6 +32,15 @@ def clear_history(req_state_idx: int | None = None) -> None:
         _HISTORY.clear()
     else:
         _HISTORY.pop(int(req_state_idx), None)
+
+
+def set_last_ctx(rows: Sequence[Sequence[int]]) -> None:
+    global _LAST_CTX
+    _LAST_CTX = [[int(v) for v in row] for row in rows]
+
+
+def get_last_ctx() -> list[list[int]] | None:
+    return _LAST_CTX
 
 
 def update_from_step(
@@ -60,5 +70,7 @@ __all__ = [
     "set_history",
     "get_history",
     "clear_history",
+    "set_last_ctx",
+    "get_last_ctx",
     "update_from_step",
 ]

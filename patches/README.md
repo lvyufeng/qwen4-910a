@@ -10,6 +10,10 @@
 |---|---|
 | `qwen4_ascend/core.py` | Qwen4 文本核心：30 层 GDN + 10 层 QSA、256 专家 top-8 MoE + shared expert、GatedResidual HC mixer、PLE/Engram host 表、TP all-reduce；含 QSA decode 固定 KV pad、int8 路由专家（`QWEN4_910A_EXPERTS_INT8=weight/w8a8`） |
 | `qwen4_ascend/vllm_model.py` | `Qwen4AscendForCausalLM`：接入 vLLM V2 runner，bucket padding（warmup T=1 / profile T=16）、`prepare_inputs` / `compute_logits`、dummy `Attention` 注册、把 `max_model_len` 传给 QSA decode pad |
+| `qwen4_ascend/mtp_model.py` | MTP draft 模型（1 层 full-attention，共享 target embed/lm_head，加载 `mtp.*` 权重）及 `Qwen4AscendMTP` adapter |
+| `qwen4_ascend/graph_decode.py` | 手工 `aclmdlRIBuildBegin`/`aclmdlRIBindStream`/`aclmdlRIExecuteAsync` 图执行器、裸 `HcclAllReduce`（T=1 decode 图） |
+| `qwen4_ascend/graph_decode_spec.py` | MTP target 固定 `T=k+1` 验证图（GDN/PLE 回滚快照）与 draft 固定 T 图（k=2 时 T=3/T=1 共享 KV） |
+| `qwen4_ascend/ngram_state.py` | 投机解码 host 侧 accepted-token 历史与 PLE ngram context |
 | `qwen4_ascend/sampling_fallback.py` | V2 sampler 的 PyTorch fallback：`gumbel_sample`（greedy device fast path + 确定性 CPU Gumbel 非 greedy）、`apply_temperature`、`post_update`、`gather_block_tables`、`compute_slot_mappings`、`prepare_pos_seq_lens` 等，及 `[qwen4-rt]` profiling 包装 |
 | `qwen4_ascend/__init__.py` | 包入口 |
 
@@ -48,3 +52,7 @@ python scripts/install_qwen4_vllm.py
 - PLE 表常驻 host CPU，不随 `.to(npu)` 搬运；每步只拷贝命中的 ngram 行。
 - 旧的规划文档 `docs/deployment.md` 中关于直接回移上游 `qwen4_exp`、`--quantization ascend`
   和 Engram UVA 的内容为早期设想，实际实现以 `docs/implementation.md` 为准。
+- MTP 默认随 `serve_qwen4_tp8.sh` 开启（`NUM_SPEC_TOKENS=1`）；`SPEC_CONFIG=0` 可关闭，
+  `QWEN4_SPEC_GRAPH=0` / `QWEN4_DRAFT_GRAPH=0` 可分别回退 target/draft 图。
+  性能、正确性边界（含 greedy 分支非确定性）与 100 tok/s 目标差距见
+  `docs/implementation.md` 3.6 节。

@@ -1,5 +1,8 @@
 # Qwen4-35B-A3B on Ascend 910A — 部署方案
 
+> **2026-12-25 更新**：MTP 投机解码（k=1 默认）与手工 `aclmdlRI` 图捕获已实现并实测，
+> 性能/限制见 `implementation.md` 3.6 节；现网 `serve_qwen4_tp8.sh` 默认开启 MTP。
+>
 > **2026-12-24 更新**：本文是最初的方案/显存账草稿。实际交付采用了纯
 > torch/torch_npu 模型核心 + vLLM V2 adapter，未使用上游 `qwen4_exp` 回移、
 > `--quantization ascend` 或 Engram UVA；910A 上 ACLNN int8 matmul 经实测不可用，

@@ -268,6 +268,22 @@ class Qwen4AscendMTP(nn.Module):
                 prefix=f"{prefix}.qwen4_mtp_qsa.{idx}.attn",
                 attn_type=AttentionType.DECODER,
             )
+        self._decode_kv_pad = decode_kv_pad
+        self._draft_graph_enabled = os.environ.get(
+            "QWEN4_DRAFT_GRAPH", "1"
+        ) not in ("", "0", "false", "False")
+        try:
+            spec_cfg = getattr(vllm_config, "speculative_config", None)
+            self._mtp_num_spec_tokens = int(
+                getattr(spec_cfg, "num_speculative_tokens", 1) or 1
+            )
+        except Exception:
+            self._mtp_num_spec_tokens = 1
+        self._mtp_num_spec_tokens = max(1, int(self._mtp_num_spec_tokens))
+        k = self._mtp_num_spec_tokens
+        self._draft_graph_ts = (k + 1, 1) if k > 1 else (2,)
+        self._draft_graph_runner = None
+        self._draft_graph_needs_sync = True
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_tokens(input_ids)
@@ -277,6 +293,8 @@ class Qwen4AscendMTP(nn.Module):
 
     def reset_state(self) -> None:
         self.model.reset_state()
+        if self._draft_graph_runner is not None:
+            self._draft_graph_needs_sync = True
 
     def forward(
         self,
@@ -290,6 +308,54 @@ class Qwen4AscendMTP(nn.Module):
     ):
         if hidden_states is None:
             raise ValueError("Qwen4AscendMTP.forward requires hidden_states")
+        if (
+            self._draft_graph_enabled
+            and spec_step_idx == 0
+            and input_ids is not None
+            and positions is not None
+            and inputs_embeds is None
+        ):
+            try:
+                T = int(input_ids.reshape(-1).numel())
+                hs_rows = int(hidden_states.shape[0])
+            except Exception:
+                T = -1
+                hs_rows = -1
+            if T in self._draft_graph_ts and hs_rows == T:
+                if self._draft_graph_runner is None:
+                    from .graph_decode_spec import DraftGraphRunner
+
+                    pad = int(self._decode_kv_pad or 0) or 512
+                    self._draft_graph_runner = DraftGraphRunner(
+                        self.model,
+                        self.device,
+                        decode_kv_pad=pad,
+                        T_values=self._draft_graph_ts,
+                    )
+                    self._draft_graph_needs_sync = True
+                    print(
+                        f"[qwen4-spec-graph] draft runner created pad={pad} "
+                        f"T_values={self._draft_graph_ts}",
+                        flush=True,
+                    )
+                if self._draft_graph_needs_sync:
+                    self._draft_graph_runner.mark_eager()
+                    self._draft_graph_needs_sync = False
+                t0 = time.perf_counter()
+                out = self._draft_graph_runner.replay(
+                    input_ids, positions, hidden_states
+                )
+                if os.path.exists("/tmp/qwen4_profile_on") and getattr(
+                    self.tp, "rank", 0
+                ) == 0:
+                    print(
+                        f"[qwen4-spec-prof] draft replay="
+                        f"{(time.perf_counter()-t0)*1e3:.2f}ms",
+                        flush=True,
+                    )
+                return out
+            if self._draft_graph_runner is not None:
+                self._draft_graph_needs_sync = True
         return self.model(
             input_ids=input_ids,
             positions=positions,

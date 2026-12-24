@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Ascend 910A — 实现与实测
 
-> 2026-12-24，机器 `ts-87`：8 × Ascend 910A 32GB，755GB host RAM，
+> 2026-12-24（MTP/图捕获更新于 2026-12-25），机器 `ts-87`：8 × Ascend 910A 32GB，755GB host RAM，
 > 2 行 × 4 列 HCCS（0-3 / 4-7 各自全互联）。软件栈：CANN 9.2.0（不要用 9.3）、
 > Python 3.12 + torch 2.10.0 + torch_npu 2.10.0.post7、vLLM 0.30.0 + vllm-ascend
 > 0.30.0（`/data/h3fast/rt` venv）、transformers 5.22.2。
@@ -23,6 +23,13 @@ GDN、hc 的 910A kernel；因此本仓库采用：
   logits 计算，并在 QSA 层注册 dummy `Attention` 以满足 vLLM 的 KV cache/metadata 流程。
 - **`patches/qwen4_ascend/sampling_fallback.py`**：910A 无 Triton 时替换 V2 sampler 的
   PyTorch fallback，及针对单请求 decode 的 device-side fast path 与 runtime profiling。
+- **`patches/qwen4_ascend/mtp_model.py`**：MTP draft 模型（1 层 full-attention，
+  与 target 共享 embed / lm_head，加载 `mtp.*` 31 个权重）及 vLLM MTP adapter。
+- **`patches/qwen4_ascend/graph_decode.py` / `graph_decode_spec.py`**：910A 不支持
+  ACLGraph/`aclmdlRICaptureBegin`，改用 `aclmdlRIBuildBegin` 手工建图执行
+  T=1 decode 图以及 MTP 的 target/draft 固定 T 验证图；含裸 `HcclAllReduce`。
+- **`patches/qwen4_ascend/ngram_state.py`**：投机解码的 host 侧 accepted-token
+  历史和 PLE ngram context，避免每步从 UVA `all_token_ids` 读回。
 - **`scripts/prepare_qwen4_text_config.py`**：生成 `/data/models/Qwen4-35B-A3B-text`
   （只重写配置，safetensors/tokenizer 软链；禁用 mRoPE，因为 V2 mRoPE 依赖 Triton）。
 - **`scripts/install_qwen4_vllm.py`**：把 `patches/qwen4_ascend` 安装到
@@ -214,6 +221,128 @@ fast path：
   （A，含算子编译），B 首次约 4.1 s；同 seed=42 下 A/B 输出一致
   （" ___ and the currency!\n\nThe capital"）。
 
+### 3.6 MTP 投机解码与手工图捕获（2026-12-25）
+
+#### 3.6.1 实现与开关
+
+- **draft 模型**：`Qwen4AscendMTP` 加载 `mtp.*` 共 31 个权重（1 层 full-attention，
+  `mtp_num_hidden_layers=1`），与 target 共享 `embed_tokens` / `lm_head`；
+  draft forward 输入 `input_ids` / `positions` / target 末层 multi-stream hidden
+  `[T, hc*H]`，返回 `(sample_hidden [T,H], multi_hidden [T,hc*H])`。
+- **target 配合**：`Qwen4TextModel.forward` 保存 `_last_multi_hidden`；GDN/PLE 增加
+  per-token 状态快照，拒绝 draft token 时回滚；PLE 支持 `ngram_context` 覆盖；
+  `ngram_state.py` 在 host 侧维护 accepted-token 历史，拒绝后无需从 UVA 读回。
+- **拒绝采样**：`sampling_fallback.py` 用纯 torch 实现 V2 rejection sampler
+  （greedy 精确：`draft_sampled[start+i+1]` vs `target argmax[start+i]`；
+  非 greedy 为 one-hot draft 近似），并替换 `get_num_sampled_and_rejected`、
+  `post_update`、`prepare_prefill_inputs`/`prepare_pos_seq_lens`/
+  `combine_sampled_and_draft_tokens` 等 CPU 辅助函数。
+- **手工图捕获**：910A 上 `torch.npu.NPUGraph` / `aclmdlRICaptureBegin` 失败；
+  `graph_decode.py` 用 `aclmdlRIBuildBegin` → `aclmdlRIBindStream`(persistent stream)
+  → ops → `aclmdlRIEndTask` → `aclmdlRIBuildEnd` → `aclmdlRIExecuteAsync` 建图，
+  HCCL 改为裸 `HcclAllReduce` 记录进 RI。每 2 层一个 chunk（40 层 + final mixer
+  共 21 个 RI；draft 单 RI / target+draft 各按 T 一个 RI）。
+  - `graph_decode_spec.py::SpecTargetGraphRunner`：固定 `T=k+1` 的 target
+    验证图，k=1 默认 T=2；QSA KV 按 `comp+t` 行写入，GDN/PLE 在捕获图内保存
+    per-token 状态快照，下一 step 若拒绝则从 `comp-prev_start` 边界快照恢复；
+    PLE host 表在 host 端算好 `[T, emb]` 后拷入。
+  - `graph_decode_spec.py::DraftGraphRunner`：固定 T 的 draft 图，与 target
+    共享裸 HCCL；k=1 只建 T=2 图；k=2 建 T=3 与 T=1 两张图，共享静态 KV。
+- **环境变量**：
+
+  | 变量 | 默认 | 作用 |
+  |---|---|---|
+  | `NUM_SPEC_TOKENS` | `1` | MTP 投机步数 k；`serve_qwen4_tp8.sh` 默认开启 MTP |
+  | `SPEC_CONFIG` | 自动生成 MTP 配置 | 设为 `0` / `none` 关闭 MTP（走旧非 MTP 路径） |
+  | `QWEN4_SPEC_GRAPH` | `1` | `0` 关闭 target T=k+1 图（保留 MTP eager） |
+  | `QWEN4_DRAFT_GRAPH` | `1` | `0` 关闭 draft 固定 T 图 |
+  | `QWEN4_MTP_DEBUG` | `0` | 打开 MTP 调试打印（会显著拖慢） |
+  | `QWEN4_GRAPH_SYNC_EACH_CHUNK` | `1` | 每 chunk 同步一次；关闭可减少同步开销但需验证 |
+
+#### 3.6.2 真机性能（TP8，FP16，greedy，单请求）
+
+| 配置 | 16 token 暖请求 | 32 token 非流式 | 流式 TTFT | decode 段吞吐 | 首次冷请求 |
+|---|---|---|---|---|---|
+| 旧非 MTP eager（3.1 节基线） | wall ~4 s | — | 0.30–0.32 s | ~3.9–4.0 tok/s | 25–46 s |
+| MTP eager（k=1，未开图） | wall ~3.02 s（~5.3 tok/s） | — | — | ~5.3 tok/s | — |
+| **MTP + target/draft 图，k=1（默认）** | **wall 0.94 s**（avg_tpot 58 ms/chunk，10 chunks） | **1.375–1.419 s → 22.55–23.27 tok/s** | **0.396–0.449 s** | **30.97–31.47 tok/s** | **约 89 s**（含建图/编译） |
+| MTP + 图，k=2（`NUM_SPEC_TOKENS=2`） | — | 1.392–1.454 s → 22.01–22.98 tok/s | 0.446–0.474 s | 30.40–30.75 tok/s | 约 87 s |
+
+- k=2 下每步可接受 2–3 个 token（典型 acceptance 2.4/step），但 target T=3 图
+  replay 41 ms（T=2 为 35 ms），总吞吐与 k=1 基本持平，因此**默认仍为 k=1**。
+- 16 token 流式 `bench_qwen4.py` 的 `total_chunks=10`（每 chunk 可含多个 token），
+  所以其 `throughput_tps`（按 chunks 计）会低估真实 tokens/s；上表 32 token 数据用
+  `/v1/completions` 的 `usage.completion_tokens` 计算。
+- **未达到单路 >100 tok/s（<10 ms/token）目标**：k=1 稳态单步约 58 ms，其中
+  target 图执行 **35 ms**（40 层 MoE/线性 + 10 层 QSA fp32 attention，T=2 行，
+  纯 torch 核心在 910A 上无法进一步摊薄）、target `compute_logits` 3.5 ms、
+  rejection 1.4 ms、post_update 1.8 ms、draft 图 2–4.5 ms、其余 host/调度约
+  10–15 ms。要突破 100 tok/s 必须进一步降低 target 图 device 时间（TBE FA / MoE
+  融合 / 更低精度算子）并把 host 与 target 执行流水化；仅靠当前图捕获与 k=1/2
+  最多到 ~31 tok/s（decode 段）/ ~23 tok/s（端到端）。
+
+#### 3.6.3 关键优化与修复
+
+- **QSA 多 token 验证固定 KV pad**：`q_len>1` 时也使用 `decode_kv_pad`（512），
+  避免 T=2 验证在 16/32/64... 触发 ACLNN 重编译（曾导致单步偶发 11.9 s）。
+- **`post_update` 去掉 `.nonzero`**：910A 上 `nonzero`+`numel` 每次触发 host 同步，
+  原实现每步 21 ms；改为按 CPU `num_sampled` 标量循环 + `scatter_`/`index_select`
+  后 host 1.7 ms（total 1.8 ms）。
+- **跳过无 penalty 请求的 `output_bin_counts` 更新**：`PenaltiesState` 总分配
+  `[max_num_reqs, vocab]` int32，单行 `index_add_` 在 910A 上也要 ~9 ms/token；
+  通过包装 `PenaltiesState.add_request` 跟踪是否启用 penalty，未启用时跳过更新，
+  使每步再省 ~18 ms（k=1 从 77 ms/chunk 降到 58 ms/chunk）。
+- **`combine_sampled_and_draft_tokens` 去掉 `.nonzero`**：用 `where`+`scatter_`
+  保持异步；仅在索引越界（空 query 等边界）时退回 CPU 列表路径。
+- **draft 图免每步 D2H**：k=1 下 QSA mask 保证写入行覆盖旧 KV，T=2 调用不再
+  读 `positions[0]` 到 host；仅在 eager→graph 切换时从 eager 状态同步一次。
+- **k>1 `update_draft_inputs` 修复**：vllm-ascend 310P 的
+  `update_draft_inputs_cpu` 忽略 `current_draft_step`，k=2 时每步覆盖 draft
+  第 0 列、第 1 列恒 0，导致 draft 永远被拒；改为直接读设备标量 `step` 的自实现
+  `update_draft_inputs_torch` 后 k=2 acceptance 恢复到 2–3 token/step。
+
+#### 3.6.4 正确性验证与已知分叉
+
+- **tiny NPU parity**：`scripts/test_spec_graph_tiny.py` 在 TP1 tiny 模型上对照
+  eager 参考实现：
+  - target T=2：接受/拒绝回滚场景 `max_diff = 0`；
+  - target T=3：含最后一行拒绝回滚场景 `max_diff = 0`（`TARGET T=3 RESULT: PASS worst=0.000e+00`）；
+  - draft 多 T（T=3 + T=1 共享 KV，含 stale 位置行）：`sample`/`multi`
+    `max_diff = 0`（`DRAFT RESULT: PASS`）。
+- **真机**：MTP + 图输出整体连贯，前 32 token 与 target 语义一致；多次重复运行
+  prompt `"The capital of France is"` 观察到以下几类续写（`max_tokens=32`）：
+  - `" Paris. The capital of France is not London. Therefore, ..."`（正确分支）；
+  - `" Paris. The capital of Germany is Berlin. The capital of Italy is Rome..."`（分支翻转）；
+  - `" Paris. The capital of Spain is Madrid. ..."`（分支翻转）。
+  这些分支在旧非 MTP 文档 3.3 节中也出现过（FP16 基座 greedy 近 tie + NPU
+  归约顺序非确定性），但在 MTP/图路径下出现频率较高（本次 32 token 5 次中约 3 次）。
+  已做的隔离实验：关闭 ngram_context 后 Spain 分支未再出现（8/8 France），但
+  PLE context 在拒绝后不严格回滚；强制拒绝、关闭 bonus、打印/同步都会改变
+  触发概率。**根因尚未完全定位**，发布时需按已知限制披露；对输出确定性敏感的
+  场景可用 `SPEC_CONFIG=0` 关闭 MTP。
+- 首次冷请求约 **89 s**（target prefill 25 s + target T=2 图/新 shape 编译 +
+  draft 图捕获），暖请求 TTFT ~0.4 s。图按 T 特化，切换 `NUM_SPEC_TOKENS`
+  会重新建图。
+
+#### 3.6.5 复现命令
+
+```bash
+# 默认：MTP k=1 + target/draft 图
+NUM_SPEC_TOKENS=1 bash scripts/serve_qwen4_tp8.sh > /data/qwen4_tp8_mtp.log 2>&1 &
+
+# 暖机 + 32 token 吞吐（用 usage.completion_tokens 计，避免 bench_qwen4 的 chunks 口径问题）
+python /tmp/bench_tps.py 32
+
+# 验证图捕获与 MTP 路径
+python scripts/test_spec_graph_tiny.py target 2
+python scripts/test_spec_graph_tiny.py target 3
+python scripts/test_spec_graph_tiny.py draft
+
+# 对比：关闭 MTP 图（MTP eager）/ 关闭 MTP
+QWEN4_SPEC_GRAPH=0 QWEN4_DRAFT_GRAPH=0 NUM_SPEC_TOKENS=1 bash scripts/serve_qwen4_tp8.sh ...
+SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
+```
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度会触发首次编译**：当前 bucket 只固定了 MoE/HC 的 T（16），
@@ -232,12 +361,23 @@ fast path：
    若未来 batch 增大可改带 seed 的 NPU kernel。
 5. **`MAX_NUM_SEQS=1` 基线**：单请求 decode 快路径覆盖最好；多并发请求会走
    旧 fallback，延迟/正确性尚未系统测试。本次 TP4×2 的并发吞吐来自两个独立副本。
-6. **无 CUDA/NPU graph**：910A 当前驱动/固件下 `torch.npu.NPUGraph` 捕获失败
-   （ACL capture assert），全部 eager 执行。
+6. **手工 `aclmdlRI` 图而非 ACLGraph**：910A 当前驱动/固件下 `torch.npu.NPUGraph`
+   与 `aclmdlRICaptureBegin` 均失败；已实现手工 `aclmdlRIBuildBegin` 建图
+   （见 3.6），但图按固定 T / 形状特化，首次构建约 90 s，且 target/draft 图与
+   eager 路径切换时需同步状态。
 7. **PLE host 内存**：TP8 每 rank ~5.12GiB、TP4 每 rank ~10.24GiB host 内存；
    机器有 755GB，足够，但多实例部署需计入 host RAM。
-8. **不支持 MTP/vision**：当前只加载文本主干并跳过 aux 权重（loader 报告
-   `ignored_aux: 394`）。
+8. **vision 仍不支持**：只加载文本主干与 MTP 权重；vision 塔权重加载时跳过
+   （loader 报告 `ignored_aux: 394` 含 vision 等 aux 权重）。
+9. **未达到 100 tok/s 目标**：MTP + 图路径实测端到端约 **23 tok/s**、decode
+   段约 **31 tok/s**（k=1，TP8，greedy，32 token），距离单路 >100 tok/s
+   仍有约 3–4× 差距。主要受 target 图 35 ms/step（40 层纯 torch MoE/线性 +
+   QSA fp32 attention）限制；TBE/TIK FA 原型在 model RI 捕获下 replay 报
+   MTE 无效 GM 地址，尚未集成。后续方向：TBE FA、MoE/线性算子融合、host 与
+   target 执行重叠、图内多步/更深的 MTP 验证。
+10. **MTP greedy 分支非确定性**：MTP + 图路径下同一 prompt 重复运行仍可能出现
+    "Germany is Berlin" / "Spain is Madrid" 等正确但非预期的分支翻转（详见 3.6.4）；
+    旧非 MTP 也有类似近 tie 翻转，但 MTP 路径频率更高，根因尚未完全定位。
 
 ## 5. 复现命令
 
@@ -250,9 +390,12 @@ python scripts/prepare_qwen4_text_config.py \
 # 2) 安装补丁到 vLLM site-packages（每次改 core 后重跑）
 python scripts/install_qwen4_vllm.py
 
-# 3) 单实例 FP16 TP8
+# 3) 单实例 FP16 TP8（默认 MTP k=1 + target/draft 图；SPEC_CONFIG=0 关闭 MTP）
 ADDITIONAL_CONFIG='{"enable_cpu_binding": false}' \
   bash scripts/serve_qwen4_tp8.sh > /data/qwen4_real_serve.log 2>&1 &
+# 3b) 32 token 吞吐（usage.completion_tokens 口径）与关闭 MTP
+python /tmp/bench_tps.py 32
+SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh > /data/qwen4_real_serve.log 2>&1 &
 
 # 4) TP4 × 2：两个副本都用 FP16
 bash scripts/serve_qwen4_tp4x2.sh > /data/qwen4_tp4_launch.log 2>&1 &

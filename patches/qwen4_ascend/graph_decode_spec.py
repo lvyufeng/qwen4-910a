@@ -1,0 +1,892 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Model-RI graphs for MTP speculative verification on Ascend 910A.
+
+Two fixed-shape graphs are provided:
+
+* :class:`SpecTargetGraphRunner` replays ``T = k + 1`` target tokens
+  (default ``T = 2`` for MTP with one speculative step) with GDN / PLE
+  rollback snapshots so a rejected draft token can be discarded.
+* :class:`DraftGraphRunner` replays the one-layer MTP draft model for the
+  same ``T`` rows using the target model's pre-final-mixer multi-stream
+  hidden states.
+
+Both use the manual ``aclmdlRI`` build/replay path from :mod:`graph_decode`
+(the 910A stack rejects stream capture) and a raw ``HcclAllReduce`` bound to
+the capture stream.
+"""
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import time
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from .graph_decode import KeepOutputs, RawHccl, _Acl
+
+_SHARED_HCCL: RawHccl | None = None
+
+
+def _shared_hccl(device: torch.device, tp: Any) -> RawHccl | None:
+    """Return a process-wide raw HCCL communicator (created on demand)."""
+    global _SHARED_HCCL
+    if tp.size <= 1:
+        return None
+    if _SHARED_HCCL is None:
+        import torch.distributed as dist
+
+        if not dist.is_initialized():
+            raise RuntimeError("Spec graph TP>1 needs torch.distributed")
+        _SHARED_HCCL = RawHccl(dist.get_rank(), tp.size, device)
+    return _SHARED_HCCL
+
+
+class _GraphBase:
+    def _init_graph(self) -> None:
+        self._acl = _Acl()
+        self._exec_stream_raw = ctypes.c_void_p()
+        rc = self._acl.create_stream(ctypes.byref(self._exec_stream_raw))
+        if rc != 0:
+            raise RuntimeError(f"aclrtCreateStream failed: {rc}")
+        self._ris: list[ctypes.c_void_p] = []
+        self._capture_streams: list[tuple[ctypes.c_void_p, Any]] = []
+        self._chunk_names: list[str] = []
+        self._kept_chunks: list[list[torch.Tensor]] = []
+        self._last_modes: list[KeepOutputs] = []
+        self._captured = False
+        self._sync_each_chunk = os.environ.get(
+            "QWEN4_GRAPH_SYNC_EACH_CHUNK", "1"
+        ) not in ("0", "false", "False")
+
+    def _build_chunk(self, name: str, fn: Any) -> KeepOutputs:
+        acl = self._acl
+        ps = ctypes.c_void_p()
+        rc = acl.create_stream_cfg(ctypes.byref(ps), 0, 0x4)
+        if rc != 0:
+            raise RuntimeError(
+                f"chunk {name}: aclrtCreateStreamWithConfig(PERSISTENT) failed: {rc}"
+            )
+        ext = torch.npu.ExternalStream(ps.value)
+        ri = ctypes.c_void_p()
+        rc = acl.build_begin(ctypes.byref(ri), 0)
+        if rc != 0:
+            raise RuntimeError(f"chunk {name}: aclmdlRIBuildBegin failed: {rc}")
+        rc = acl.bind_stream(ri, ps, 0)
+        if rc != 0:
+            raise RuntimeError(f"chunk {name}: aclmdlRIBindStream failed: {rc}")
+        mode = KeepOutputs()
+        with torch.npu.stream(ext):
+            mode.__enter__()
+            try:
+                fn()
+            finally:
+                mode.__exit__(None, None, None)
+        torch.npu.current_stream(self.device).synchronize()
+        rc_end = acl.end_task(ri, ps)
+        rc_build = acl.build_end(ri, None)
+        if rc_end != 0 or rc_build != 0:
+            raise RuntimeError(
+                f"chunk {name}: model RI build failed: end_task={rc_end} "
+                f"build_end={rc_build} ops={len(mode.names)}"
+            )
+        self._capture_streams.append((ps, ext))
+        self._ris.append(ri)
+        self._chunk_names.append(name)
+        self._kept_chunks.append(mode.keep)
+        self._last_modes.append(mode)
+        return mode
+
+    def _execute_chunks(self) -> None:
+        acl = self._acl
+        for idx, ri in enumerate(self._ris):
+            rc = acl.execute_async(ri, self._exec_stream_raw)
+            if rc != 0:
+                raise RuntimeError(f"aclmdlRIExecuteAsync chunk{idx} failed: {rc}")
+            if self._sync_each_chunk:
+                rc = acl.sync_stream(self._exec_stream_raw)
+                if rc != 0:
+                    raise RuntimeError(f"aclrtSynchronizeStream chunk{idx} failed: {rc}")
+        if not self._sync_each_chunk:
+            rc = acl.sync_stream(self._exec_stream_raw)
+            if rc != 0:
+                raise RuntimeError(f"aclrtSynchronizeStream failed: {rc}")
+        torch.npu.synchronize()
+
+    def _close_graph(self) -> None:
+        for ri in self._ris:
+            if ri.value:
+                self._acl.destroy_ri(ri)
+        self._ris = []
+        for ps, _ext in self._capture_streams:
+            if ps.value:
+                self._acl.destroy_stream(ps)
+        self._capture_streams = []
+        if self._exec_stream_raw.value:
+            self._acl.destroy_stream(self._exec_stream_raw)
+            self._exec_stream_raw = ctypes.c_void_p()
+
+
+class SpecTargetGraphRunner(_GraphBase):
+    """Fixed-T target verification graph with GDN/PLE rollback snapshots."""
+
+    def __init__(
+        self,
+        model: Any,
+        device: torch.device,
+        decode_kv_pad: int,
+        *,
+        T: int = 2,
+        tp_group: Any = None,
+    ) -> None:
+        self.model = model
+        self.device = torch.device(device)
+        self.decode_kv_pad = int(decode_kv_pad)
+        if self.decode_kv_pad <= 0:
+            raise ValueError("decode_kv_pad must be positive")
+        self.T = int(T)
+        self.tp = model.tp
+        self.hccl = _shared_hccl(self.device, self.tp)
+        self._orig_all_reduce = None
+        if self.hccl is not None:
+            self._orig_all_reduce = self.tp._all_reduce_fn
+            self.tp._all_reduce_fn = self.hccl.all_reduce
+        self._init_graph()
+        self._needs_state_sync = True
+        self._prev_valid = False
+        self._prev_start_comp = -1
+        self._replay_count = 0
+        self._out: torch.Tensor | None = None
+        self._out_multi: torch.Tensor | None = None
+        self._alloc_static_buffers()
+
+    # ---- static buffers -------------------------------------------------
+    def _alloc_static_buffers(self) -> None:
+        model = self.model
+        text = model.model
+        self.text = text
+        self.hidden_size = int(text.hidden_size)
+        self.hc_count = int(text.hc_count)
+        self.hc_hidden = self.hidden_size * self.hc_count
+        self.dtype = next(text.parameters()).dtype
+        T = self.T
+        self._host_input = torch.zeros(2 * T + 1, dtype=torch.long)
+        self._input_buf = torch.zeros(2 * T + 1, dtype=torch.long, device=self.device)
+        self.input_ids_buf = self._input_buf[0:T]
+        self.positions_buf = self._input_buf[T : 2 * T]
+        self.comp_buf = self._input_buf[2 * T : 2 * T + 1]
+        self._arange_need = torch.arange(
+            self.decode_kv_pad, dtype=torch.long, device=self.device
+        ).view(1, self.decode_kv_pad)
+        self._row_index = torch.arange(
+            self.decode_kv_pad, dtype=torch.long, device=self.device
+        )
+        self._q_arange = torch.arange(
+            T, dtype=torch.long, device=self.device
+        ).view(T, 1)
+        try:
+            lpc = int(os.environ.get("QWEN4_GRAPH_LAYERS_PER_CHUNK", "2"))
+        except ValueError:
+            lpc = 2
+        self._layers_per_chunk = max(1, lpc)
+        self._handoff_hidden = [
+            torch.zeros(T, self.hc_hidden, dtype=self.dtype, device=self.device)
+            for _ in range(2)
+        ]
+        self._handoff_block = [
+            torch.zeros(T, self.hidden_size, dtype=self.dtype, device=self.device)
+            for _ in range(2)
+        ]
+        self._handoff_inj = [
+            torch.zeros(T, self.hc_count, dtype=self.dtype, device=self.device)
+            for _ in range(2)
+        ]
+        self._out = torch.zeros(T, self.hidden_size, dtype=self.dtype, device=self.device)
+        self._out_multi = torch.zeros(
+            T, self.hc_hidden, dtype=self.dtype, device=self.device
+        )
+        self.kv_k: dict[int, torch.Tensor] = {}
+        self.kv_v: dict[int, torch.Tensor] = {}
+        self.gdn_conv: dict[int, torch.Tensor] = {}
+        self.gdn_ssm: dict[int, torch.Tensor] = {}
+        self.gdn_snap_conv: dict[int, list[torch.Tensor]] = {}
+        self.gdn_snap_ssm: dict[int, list[torch.Tensor]] = {}
+        self.ple_conv: dict[int, torch.Tensor] = {}
+        self.ple_emb: dict[int, torch.Tensor] = {}
+        self.ple_snap_conv: dict[int, list[torch.Tensor]] = {}
+        self.ple_ctx: dict[int, list[int]] = {}
+        for i, layer in enumerate(text.layers):
+            if layer.self_attn is not None:
+                qsa = layer.self_attn
+                self.kv_k[i] = torch.zeros(
+                    self.decode_kv_pad,
+                    qsa.local_kv_heads,
+                    qsa.head_dim,
+                    dtype=self.dtype,
+                    device=self.device,
+                )
+                self.kv_v[i] = torch.zeros_like(self.kv_k[i])
+            if layer.linear_attn is not None:
+                gdn = layer.linear_attn
+                self.gdn_conv[i] = torch.zeros(
+                    gdn.conv_kernel - 1,
+                    gdn.qkv_local,
+                    dtype=self.dtype,
+                    device=self.device,
+                )
+                self.gdn_ssm[i] = torch.zeros(
+                    gdn.local_v_heads,
+                    gdn.head_v_dim,
+                    gdn.head_k_dim,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                self.gdn_snap_conv[i] = [
+                    torch.empty_like(self.gdn_conv[i]) for _ in range(T)
+                ]
+                self.gdn_snap_ssm[i] = [
+                    torch.empty_like(self.gdn_ssm[i]) for _ in range(T)
+                ]
+            if layer.ple is not None:
+                ple = layer.ple
+                self.ple_conv[i] = torch.zeros(
+                    ple.conv_state_len,
+                    ple.hc_hidden_size,
+                    dtype=self.dtype,
+                    device=self.device,
+                )
+                self.ple_snap_conv[i] = [
+                    torch.empty_like(self.ple_conv[i]) for _ in range(T)
+                ]
+                self.ple_emb[i] = torch.zeros(
+                    T, ple.ple_embed_dim, dtype=self.dtype, device=self.device
+                )
+                self.ple_ctx[i] = [ple.eos_token_id] * ple.ngram_ctx_len
+
+    # ---- state transfer -------------------------------------------------
+    def mark_eager(self) -> None:
+        self._needs_state_sync = True
+        self._prev_valid = False
+
+    def _sync_state_from_eager(
+        self, ngram_context: list[int] | None = None
+    ) -> None:
+        text = self.text
+        for i, layer in enumerate(text.layers):
+            if layer.linear_attn is not None:
+                state = layer.linear_attn._states.get(0)
+                if state is None:
+                    self.gdn_conv[i].zero_()
+                    self.gdn_ssm[i].zero_()
+                else:
+                    self.gdn_conv[i].copy_(state[0])
+                    self.gdn_ssm[i].copy_(state[1])
+            if layer.self_attn is not None:
+                state = layer.self_attn._kv_states.get(0)
+                gk = self.kv_k[i]
+                gv = self.kv_v[i]
+                gk.zero_()
+                gv.zero_()
+                if state is not None:
+                    kb, vb = state
+                    n = min(int(kb.shape[0]), int(gk.shape[0]))
+                    gk[:n].copy_(kb[:n])
+                    gv[:n].copy_(vb[:n])
+            if layer.ple is not None:
+                ple = layer.ple
+                state = ple._conv_states.get(0)
+                if state is None:
+                    self.ple_conv[i].zero_()
+                else:
+                    self.ple_conv[i].copy_(state)
+                if ngram_context is not None:
+                    ctx = [int(v) for v in ngram_context]
+                else:
+                    ctx = ple._ngram_ctx.get(0)
+                    if ctx is not None:
+                        ctx = [int(v) for v in ctx]
+                if ctx is None:
+                    ctx = [ple.eos_token_id] * ple.ngram_ctx_len
+                if len(ctx) < ple.ngram_ctx_len:
+                    ctx = [ple.eos_token_id] * (
+                        ple.ngram_ctx_len - len(ctx)
+                    ) + ctx
+                self.ple_ctx[i] = ctx[-ple.ngram_ctx_len :]
+        self._needs_state_sync = False
+        self._prev_valid = False
+
+    def _restore_snapshot(self, idx: int) -> None:
+        for i in self.gdn_conv:
+            self.gdn_conv[i].copy_(self.gdn_snap_conv[i][idx])
+            self.gdn_ssm[i].copy_(self.gdn_snap_ssm[i][idx])
+        for i in self.ple_conv:
+            self.ple_conv[i].copy_(self.ple_snap_conv[i][idx])
+
+    def _update_ple_emb(
+        self, tokens: list[int], ngram_context: list[int] | None
+    ) -> None:
+        text = self.text
+        T = self.T
+        for i, layer in enumerate(text.layers):
+            if layer.ple is None:
+                continue
+            ple = layer.ple
+            pe = ple.ple_embedding
+            if ngram_context is not None:
+                ctx = [int(v) for v in ngram_context]
+                if len(ctx) < ple.ngram_ctx_len:
+                    ctx = [ple.eos_token_id] * (
+                        ple.ngram_ctx_len - len(ctx)
+                    ) + ctx
+                ctx = ctx[-ple.ngram_ctx_len :]
+            else:
+                ctx = list(self.ple_ctx[i])
+            tokens_t = torch.tensor(tokens, dtype=torch.long)
+            ids = pe.ngram_ids_for_request(tokens_t, ctx)
+            self.ple_ctx[i] = (ctx + list(tokens))[-ple.ngram_ctx_len :]
+            table = pe._table
+            if table is None:
+                raise RuntimeError("PLE host table was not loaded")
+            flat = ids.reshape(-1)
+            if pe.tp.size == 1:
+                safe = flat.clamp(0, table.shape[0] - 1)
+                emb = table[safe]
+            else:
+                valid = (flat >= pe.row_start) & (flat < pe.row_end)
+                local = torch.where(
+                    valid, flat - pe.row_start, torch.zeros_like(flat)
+                )
+                emb = table[local] * valid.unsqueeze(-1).to(table.dtype)
+            emb = emb.view(T, pe.embedding_dim)
+            self.ple_emb[i].copy_(emb.to(dtype=self.dtype, device=self.device))
+
+    # ---- graph math -----------------------------------------------------
+    def _ple_forward_graph(self, layer_idx: int) -> torch.Tensor:
+        layer = self.text.layers[layer_idx]
+        ple = layer.ple
+        assert ple is not None
+        T = self.T
+        emb = self.tp.all_reduce(self.ple_emb[layer_idx])
+        key = ple.key_proj(emb)  # [T, HC*H]
+        value = ple.value_proj(emb)  # [T, H]
+        key = key.view(T, ple.hc_count, ple.hidden_size)
+        query = self._ple_hidden.view(T, ple.hc_count, ple.hidden_size)
+        key = ple.norm_key(key.reshape(T, ple.hc_hidden_size)).view(
+            T, ple.hc_count, ple.hidden_size
+        )
+        query = ple.norm_query(query.reshape(T, ple.hc_hidden_size)).view(
+            T, ple.hc_count, ple.hidden_size
+        )
+        gate = (key.float() * query.float()).sum(dim=-1, keepdim=True) / math.sqrt(
+            ple.hidden_size
+        )
+        gate = torch.sigmoid(
+            torch.sign(gate) * gate.abs().clamp_min(1e-6).sqrt()
+        ).to(self.dtype)
+        gated_value = gate * value.unsqueeze(-2)  # [T, HC, H]
+        norm_flat = ple.norm_conv(gated_value.reshape(T, ple.hc_hidden_size))
+        conv_state = self.ple_conv[layer_idx]
+        xin = torch.cat([conv_state, norm_flat], dim=0)
+        y = torch.zeros(T, ple.hc_hidden_size, dtype=self.dtype, device=self.device)
+        w_conv = ple.conv1d.weight.view(ple.hc_hidden_size, ple.conv_kernel)
+        for j in range(ple.conv_kernel):
+            off = j * ple.dilation
+            y = y + xin[off : off + T] * w_conv[:, j]
+        conv_out = F.silu(y.float()).to(self.dtype)
+        if ple.conv_state_len > 0:
+            for t in range(T):
+                self.ple_snap_conv[layer_idx][t].copy_(
+                    xin[t : t + ple.conv_state_len]
+                )
+            conv_state.copy_(xin[-ple.conv_state_len :])
+        return gated_value.reshape(T, ple.hc_hidden_size) + conv_out
+
+    def _gdn_forward_graph(self, layer_idx: int) -> torch.Tensor:
+        layer = self.text.layers[layer_idx]
+        gdn = layer.linear_attn
+        T = self.T
+        x = self._attn_input  # [T, H]
+        proj = F.linear(x, gdn._fused_in_weight())
+        qkv, z, a, b = proj.split(
+            [gdn.qkv_local, gdn.z_local, gdn.local_v_heads, gdn.local_v_heads],
+            dim=-1,
+        )
+        ratio = gdn.local_v_heads // gdn.local_k_heads
+        q_dim = gdn.local_k_heads * gdn.head_k_dim
+        v_dim = gdn.local_v_heads * gdn.head_v_dim
+        qk_scale = gdn.head_k_dim ** -0.5
+        w_conv = gdn.conv1d.weight
+        conv_state = self.gdn_conv[layer_idx]
+        ssm = self.gdn_ssm[layer_idx]
+        xin = torch.cat([conv_state, qkv], dim=0)
+        y = F.conv1d(
+            xin.transpose(0, 1).unsqueeze(0), w_conv, groups=gdn.qkv_local
+        )
+        y = y.squeeze(0).transpose(0, 1)
+        y = F.silu(y)
+        if gdn.conv_kernel > 1:
+            for t in range(T):
+                self.gdn_snap_conv[layer_idx][t].copy_(
+                    xin[t : t + gdn.conv_kernel - 1]
+                )
+            conv_state.copy_(xin[-(gdn.conv_kernel - 1) :])
+        q, k, v = y.split([q_dim, q_dim, v_dim], dim=-1)
+        q = q.view(T, gdn.local_k_heads, gdn.head_k_dim).float()
+        k = k.view(T, gdn.local_k_heads, gdn.head_k_dim).float()
+        v = v.view(T, gdn.local_v_heads, gdn.head_v_dim)
+        qk = torch.cat([q, k], dim=1)
+        qk = qk * torch.rsqrt((qk * qk).sum(-1, keepdim=True) + 1e-6)
+        q, k = qk.split([gdn.local_k_heads, gdn.local_k_heads], dim=1)
+        q = q * qk_scale
+        if ratio != 1:
+            q = q.repeat_interleave(ratio, dim=1)
+            k = k.repeat_interleave(ratio, dim=1)
+        a_s = a.float() + gdn._dt_bias32().unsqueeze(0)
+        g = gdn._a_neg().unsqueeze(0) * F.softplus(a_s)  # [T, HV]
+        beta = torch.sigmoid(b.float())  # [T, HV]
+        z_s = z.view(T, gdn.local_v_heads, gdn.head_v_dim)
+        o = torch.empty(
+            T, gdn.local_v_heads, gdn.head_v_dim, dtype=torch.float32, device=self.device
+        )
+        for t in range(T):
+            self.gdn_snap_ssm[layer_idx][t].copy_(ssm)
+            decay = torch.exp(g[t]).view(gdn.local_v_heads, 1, 1)
+            ssm.mul_(decay)
+            kt = k[t]
+            vt = v[t].float()
+            proj_t = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
+            vhat = (vt - proj_t) * beta[t].unsqueeze(-1)
+            ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
+            qt = q[t]
+            o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
+        o_norm = gdn._rmsnorm_gated(o, z_s, gdn.norm.weight)
+        out = F.linear(o_norm.reshape(T, -1), gdn.out_proj.weight)
+        return self.tp.all_reduce(out)
+
+    def _qsa_forward_graph(self, layer_idx: int) -> torch.Tensor:
+        layer = self.text.layers[layer_idx]
+        qsa = layer.self_attn
+        T = self.T
+        x = self._attn_input
+        q_out = qsa.local_heads * 2 * qsa.head_dim
+        kv_out = qsa.local_kv_heads * qsa.head_dim
+        qkv = F.linear(x, qsa._fused_qkv_weight())
+        q_flat, k_flat, v_flat = qkv.split([q_out, kv_out, kv_out], dim=-1)
+        q_gate = q_flat.view(T, qsa.local_heads, 2 * qsa.head_dim)
+        q, gate = q_gate.chunk(2, dim=-1)
+        k = k_flat.view(T, qsa.local_kv_heads, qsa.head_dim)
+        v = v_flat.view(T, qsa.local_kv_heads, qsa.head_dim)
+        q = qsa.q_norm(q)
+        k = qsa.k_norm(k)
+        q, k = qsa._apply_rope(q, k, self.positions_buf)
+        kb = self.kv_k[layer_idx]
+        vb = self.kv_v[layer_idx]
+        for t in range(T):
+            row_sel = (self._row_index == (self.comp_buf + t)).view(-1, 1, 1)
+            kb.copy_(torch.where(row_sel, k[t : t + 1], kb))
+            vb.copy_(torch.where(row_sel, v[t : t + 1], vb))
+        k_all = kb[: self.decode_kv_pad]
+        v_all = vb[: self.decode_kv_pad]
+        gqa_ratio = qsa.local_heads // qsa.local_kv_heads
+        if gqa_ratio != 1:
+            k_all = k_all.repeat_interleave(gqa_ratio, dim=1)
+            v_all = v_all.repeat_interleave(gqa_ratio, dim=1)
+        qh = q.float().permute(1, 0, 2)  # [H, T, D]
+        kh = k_all.float().permute(1, 0, 2)  # [H, P, D]
+        vh = v_all.float().permute(1, 0, 2)
+        scores = torch.matmul(qh, kh.transpose(-1, -2)) * qsa.scale
+        q_pos = self.comp_buf.view(1, 1) + self._q_arange  # [T, 1]
+        mask = self._arange_need.view(1, self.decode_kv_pad) > q_pos
+        scores = scores.masked_fill(mask.unsqueeze(0), float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        o = torch.matmul(probs, vh)
+        out = o.permute(1, 0, 2).to(x.dtype)
+        out = out * torch.sigmoid(gate.float()).to(out.dtype)
+        y = F.linear(out.reshape(T, -1), qsa.o_proj.weight)
+        return self.tp.all_reduce(y)
+
+    def _layer_forward(
+        self,
+        i: int,
+        hidden_states: torch.Tensor,
+        block_output: torch.Tensor | None,
+        injection: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        layer = self.text.layers[i]
+        attn_hc = layer.attn_hyper_connection
+        if layer.ple is not None:
+            if block_output is not None and injection is not None:
+                hidden_states = attn_hc.combine(
+                    hidden_states, block_output, injection
+                )
+                block_output = injection = None
+            self._ple_hidden = hidden_states
+            hidden_states = hidden_states + self._ple_forward_graph(i)
+        if block_output is not None and injection is not None:
+            hidden_states, block_input, injection = attn_hc.combine_and_mix(
+                hidden_states, block_output, injection
+            )
+        else:
+            hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+        self._attn_input = block_input
+        if layer.linear_attn is not None:
+            attn_out = self._gdn_forward_graph(i)
+        else:
+            attn_out = self._qsa_forward_graph(i)
+        mlp_hc = layer.mlp_hyper_connection
+        hidden_states, block_input, injection = mlp_hc.combine_and_mix(
+            hidden_states, attn_out, injection
+        )
+        mlp_out = layer.mlp(block_input)
+        return hidden_states, mlp_out, injection
+
+    def _capture(self) -> None:
+        t0 = time.perf_counter()
+        layers = self.text.layers
+        n_layers = len(layers)
+        per_chunk = max(1, min(self._layers_per_chunk, n_layers))
+        starts = list(range(0, n_layers, per_chunk))
+        T = self.T
+        for ci, start in enumerate(starts):
+            end = min(start + per_chunk, n_layers)
+
+            def build_layers(start: int = start, end: int = end, ci: int = ci) -> None:
+                if ci == 0:
+                    hidden = self.text.embed_tokens(self.input_ids_buf)
+                    hidden = hidden.repeat(1, self.hc_count)
+                    block = None
+                    inj = None
+                else:
+                    src = (ci - 1) % 2
+                    hidden = self._handoff_hidden[src]
+                    block = self._handoff_block[src]
+                    inj = self._handoff_inj[src]
+                for i in range(start, end):
+                    hidden, block, inj = self._layer_forward(i, hidden, block, inj)
+                assert block is not None and inj is not None
+                dst = ci % 2
+                self._handoff_hidden[dst].copy_(hidden)
+                self._handoff_block[dst].copy_(block)
+                self._handoff_inj[dst].copy_(inj)
+
+            self._build_chunk(f"t{start}-{end - 1}", build_layers)
+
+        src = (len(starts) - 1) % 2
+
+        def build_final() -> None:
+            mixer = self.text.hyper_connection_mixer
+            multi, sample, _ = mixer.combine_and_mix(
+                self._handoff_hidden[src],
+                self._handoff_block[src],
+                self._handoff_inj[src],
+            )
+            self._out.copy_(sample)
+            self._out_multi.copy_(multi)
+
+        self._build_chunk("final_mixer", build_final)
+        self._captured = True
+        if self._replay_count <= 3:
+            total_ops = sum(len(m.names) for m in self._last_modes)
+            print(
+                f"[qwen4-spec-graph] target T={T} captured {len(self._ris)} chunks "
+                f"in {(time.perf_counter() - t0) * 1e3:.1f}ms ops={total_ops}",
+                flush=True,
+            )
+
+    def replay(
+        self,
+        tokens: list[int],
+        comp: int,
+        ngram_context: list[int] | None = None,
+    ) -> torch.Tensor:
+        t0 = time.perf_counter()
+        self._replay_count += 1
+        T = self.T
+        if len(tokens) != T:
+            raise ValueError(f"expected {T} tokens, got {len(tokens)}")
+        comp = int(comp)
+        if self._needs_state_sync:
+            self._sync_state_from_eager(ngram_context)
+        elif self._prev_valid:
+            prev_start = self._prev_start_comp
+            prev_end = prev_start + T
+            if comp == prev_end:
+                pass
+            elif prev_start <= comp < prev_end:
+                self._restore_snapshot(comp - prev_start)
+            else:
+                raise RuntimeError(
+                    f"target graph state mismatch: prev=[{prev_start},{prev_end}) comp={comp}"
+                )
+        else:
+            # Only reachable if replay is called twice without sync/valid state.
+            self._sync_state_from_eager(ngram_context)
+
+        for i, t in enumerate(tokens):
+            self._host_input[i] = int(t)
+            self._host_input[T + i] = comp + i
+        self._host_input[2 * T] = comp
+        self._input_buf.copy_(self._host_input)
+        t_inputs = time.perf_counter()
+        self._update_ple_emb(tokens, ngram_context)
+        t_ple = time.perf_counter()
+        if not self._captured:
+            self._capture()
+        torch.npu.synchronize()
+        t_presync = time.perf_counter()
+        self._execute_chunks()
+        t_exec = time.perf_counter()
+        self._prev_start_comp = comp
+        self._prev_valid = True
+        if os.path.exists("/tmp/qwen4_profile_on") and getattr(self.tp, "rank", 0) == 0:
+            print(
+                f"[qwen4-spec-prof] target runner inputs={(t_inputs-t0)*1e3:.2f}ms "
+                f"ple={(t_ple-t_inputs)*1e3:.2f}ms "
+                f"presync={(t_presync-t_ple)*1e3:.2f}ms "
+                f"exec={(t_exec-t_presync)*1e3:.2f}ms",
+                flush=True,
+            )
+        if self._replay_count <= 3:
+            print(
+                f"[qwen4-spec-graph] target replay#{self._replay_count} comp={comp} "
+                f"{(time.perf_counter() - t0) * 1e3:.2f}ms",
+                flush=True,
+            )
+        assert self._out is not None
+        return self._out
+
+    def close(self) -> None:
+        self._close_graph()
+        if self._orig_all_reduce is not None:
+            self.tp._all_reduce_fn = self._orig_all_reduce
+
+
+class DraftGraphRunner(_GraphBase):
+    """Fixed-T graphs for the one-layer MTP draft model (shared KV state).
+
+    For ``num_speculative_tokens > 1`` vLLM calls the draft model once with
+    ``T = k + 1`` target rows and then ``k - 1`` times with ``T = 1``.  All
+    captured graphs therefore share the same static KV buffers and input
+    slices.
+    """
+
+    def __init__(
+        self,
+        predictor: Any,
+        device: torch.device,
+        decode_kv_pad: int,
+        *,
+        T_values: tuple[int, ...] = (2,),
+    ) -> None:
+        self.predictor = predictor
+        self.device = torch.device(device)
+        self.decode_kv_pad = int(decode_kv_pad)
+        self.T_values = tuple(sorted({int(t) for t in T_values}))
+        if not self.T_values:
+            raise ValueError("T_values must not be empty")
+        self.max_T = max(self.T_values)
+        self.tp = predictor.tp
+        self.hccl = _shared_hccl(self.device, self.tp)
+        self._orig_all_reduce = None
+        if self.hccl is not None:
+            self._orig_all_reduce = self.tp._all_reduce_fn
+            self.tp._all_reduce_fn = self.hccl.all_reduce
+        self._init_graph()
+        self._needs_state_sync = True
+        self._replay_count = 0
+        self._ri_by_T: dict[int, ctypes.c_void_p] = {}
+        self._alloc_static_buffers()
+
+    def _alloc_static_buffers(self) -> None:
+        p = self.predictor
+        T = self.max_T
+        self.hidden_size = int(p.hidden_size)
+        self.hc_count = int(p.hc_count)
+        self.hc_hidden = self.hidden_size * self.hc_count
+        self.dtype = next(p.parameters()).dtype
+        self.input_ids_buf = torch.zeros(T, dtype=torch.long, device=self.device)
+        self.positions_buf = torch.zeros(T, dtype=torch.long, device=self.device)
+        self.hidden_in = torch.zeros(
+            T, self.hc_hidden, dtype=self.dtype, device=self.device
+        )
+        self.sample_out = torch.zeros(
+            T, self.hidden_size, dtype=self.dtype, device=self.device
+        )
+        self.multi_out = torch.zeros(
+            T, self.hc_hidden, dtype=self.dtype, device=self.device
+        )
+        self._arange_need = torch.arange(
+            self.decode_kv_pad, dtype=torch.long, device=self.device
+        ).view(1, self.decode_kv_pad)
+        self._row_index = torch.arange(
+            self.decode_kv_pad, dtype=torch.long, device=self.device
+        )
+        self._q_arange = {
+            t: torch.arange(t, dtype=torch.long, device=self.device).view(t, 1)
+            for t in self.T_values
+        }
+        layer = p.layers[0]
+        qsa = layer.self_attn
+        self.kv_k = torch.zeros(
+            self.decode_kv_pad,
+            qsa.local_kv_heads,
+            qsa.head_dim,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        self.kv_v = torch.zeros_like(self.kv_k)
+        self._layer = layer
+        self._qsa = qsa
+
+    def mark_eager(self) -> None:
+        self._needs_state_sync = True
+
+    def _sync_state_from_eager(self) -> None:
+        state = self._qsa._kv_states.get(0)
+        self.kv_k.zero_()
+        self.kv_v.zero_()
+        if state is not None:
+            kb, vb = state
+            n = min(int(kb.shape[0]), self.decode_kv_pad)
+            self.kv_k[:n].copy_(kb[:n])
+            self.kv_v[:n].copy_(vb[:n])
+        self._needs_state_sync = False
+
+    def _qsa_graph(self, T: int) -> torch.Tensor:
+        qsa = self._qsa
+        x = self._attn_input
+        q_out = qsa.local_heads * 2 * qsa.head_dim
+        kv_out = qsa.local_kv_heads * qsa.head_dim
+        qkv = F.linear(x, qsa._fused_qkv_weight())
+        q_flat, k_flat, v_flat = qkv.split([q_out, kv_out, kv_out], dim=-1)
+        q_gate = q_flat.view(T, qsa.local_heads, 2 * qsa.head_dim)
+        q, gate = q_gate.chunk(2, dim=-1)
+        k = k_flat.view(T, qsa.local_kv_heads, qsa.head_dim)
+        v = v_flat.view(T, qsa.local_kv_heads, qsa.head_dim)
+        q = qsa.q_norm(q)
+        k = qsa.k_norm(k)
+        positions = self.positions_buf[:T]
+        q, k = qsa._apply_rope(q, k, positions)
+        kb = self.kv_k
+        vb = self.kv_v
+        comp = self.positions_buf[0:1]
+        for t in range(T):
+            row_sel = (self._row_index == (comp + t)).view(-1, 1, 1)
+            kb.copy_(torch.where(row_sel, k[t : t + 1], kb))
+            vb.copy_(torch.where(row_sel, v[t : t + 1], vb))
+        k_all = kb[: self.decode_kv_pad]
+        v_all = vb[: self.decode_kv_pad]
+        gqa_ratio = qsa.local_heads // qsa.local_kv_heads
+        if gqa_ratio != 1:
+            k_all = k_all.repeat_interleave(gqa_ratio, dim=1)
+            v_all = v_all.repeat_interleave(gqa_ratio, dim=1)
+        qh = q.float().permute(1, 0, 2)
+        kh = k_all.float().permute(1, 0, 2)
+        vh = v_all.float().permute(1, 0, 2)
+        scores = torch.matmul(qh, kh.transpose(-1, -2)) * qsa.scale
+        q_pos = comp.view(1, 1) + self._q_arange[T]
+        mask = self._arange_need.view(1, self.decode_kv_pad) > q_pos
+        scores = scores.masked_fill(mask.unsqueeze(0), float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        o = torch.matmul(probs, vh)
+        out = o.permute(1, 0, 2).to(x.dtype)
+        out = out * torch.sigmoid(gate.float()).to(out.dtype)
+        y = F.linear(out.reshape(T, -1), qsa.o_proj.weight)
+        return self.tp.all_reduce(y)
+
+    def _forward_graph(self, T: int) -> None:
+        p = self.predictor
+        ids = self.input_ids_buf[:T]
+        hs = self.hidden_in[:T]
+        emb = p.embed_tokens(ids)
+        emb = p.pre_fc_norm_embedding(emb)
+        emb = F.linear(emb, p.fc_embedding.weight)
+        h = hs.view(T, self.hc_count, self.hidden_size)
+        h = p.pre_fc_norm_hidden(h.flatten(-2)).view(
+            T, self.hc_count, self.hidden_size
+        )
+        h = F.linear(h, p.fc_hidden.weight)
+        h = emb.unsqueeze(-2) + h
+        h = h.flatten(-2)
+        layer = self._layer
+        _, block_input, injection = layer.attn_hyper_connection.mix(h)
+        self._attn_input = block_input
+        attn_out = self._qsa_graph(T)
+        h, block_input, injection = layer.mlp_hyper_connection.combine_and_mix(
+            h, attn_out, injection
+        )
+        mlp_out = layer.mlp(block_input)
+        multi, sample, _ = p.hyper_connection_mixer.combine_and_mix(
+            h, mlp_out, injection
+        )
+        self.sample_out[:T].copy_(sample)
+        self.multi_out[:T].copy_(multi)
+
+    def _capture(self, T: int) -> None:
+        t0 = time.perf_counter()
+
+        def build() -> None:
+            self._forward_graph(T)
+
+        self._build_chunk(f"draft_T{T}", build)
+        self._ri_by_T[T] = self._ris[-1]
+        if self._replay_count <= 3:
+            print(
+                f"[qwen4-spec-graph] draft T={T} captured ops="
+                f"{len(self._last_modes[-1].names)} in "
+                f"{(time.perf_counter() - t0) * 1e3:.1f}ms",
+                flush=True,
+            )
+
+    def replay(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        T = int(input_ids.reshape(-1).numel())
+        if T not in self.T_values:
+            raise ValueError(
+                f"DraftGraphRunner got T={T}, supported={self.T_values}"
+            )
+        t0 = time.perf_counter()
+        self._replay_count += 1
+        if self._needs_state_sync:
+            self._sync_state_from_eager()
+        self.input_ids_buf[:T].copy_(input_ids.reshape(-1)[:T])
+        self.positions_buf[:T].copy_(positions.reshape(-1)[:T])
+        self.hidden_in[:T].copy_(
+            hidden_states.reshape(-1, self.hc_hidden)[:T]
+        )
+        t_copy = time.perf_counter()
+        if T not in self._ri_by_T:
+            self._capture(T)
+        torch.npu.synchronize()
+        t_presync = time.perf_counter()
+        ri = self._ri_by_T[T]
+        rc = self._acl.execute_async(ri, self._exec_stream_raw)
+        if rc != 0:
+            raise RuntimeError(f"draft graph T={T} execute failed: {rc}")
+        rc = self._acl.sync_stream(self._exec_stream_raw)
+        if rc != 0:
+            raise RuntimeError(f"draft graph T={T} stream sync failed: {rc}")
+        torch.npu.synchronize()
+        t_exec = time.perf_counter()
+        if os.path.exists("/tmp/qwen4_profile_on") and getattr(self.tp, "rank", 0) == 0:
+            print(
+                f"[qwen4-spec-prof] draft T={T} copy={(t_copy-t0)*1e3:.2f}ms "
+                f"presync={(t_presync-t_copy)*1e3:.2f}ms "
+                f"exec={(t_exec-t_presync)*1e3:.2f}ms",
+                flush=True,
+            )
+        return self.sample_out[:T], self.multi_out[:T]
+
+    def close(self) -> None:
+        self._close_graph()
+        if self._orig_all_reduce is not None:
+            self.tp._all_reduce_fn = self._orig_all_reduce
+
+
+__all__ = ["SpecTargetGraphRunner", "DraftGraphRunner"]
