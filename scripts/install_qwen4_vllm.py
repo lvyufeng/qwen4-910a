@@ -65,9 +65,19 @@ def install(site_packages: Path | None = None, dry_run: bool = False) -> None:
         "ngram_state.py",
         "graph_decode.py",
         "graph_decode_spec.py",
+        "fa910a.py",
         "sampling_fallback.py",
     ):
         shutil.copy2(src / name, dst / name)
+    fa_src = src / "fa910a"
+    fa_dst = dst / "fa910a"
+    if fa_src.is_dir():
+        shutil.rmtree(fa_dst, ignore_errors=True)
+        shutil.copytree(
+            fa_src,
+            fa_dst,
+            ignore=shutil.ignore_patterns("__pycache__", "_build_*"),
+        )
     # Drop stale bytecode so Python picks up the copied sources.
     shutil.rmtree(dst / "__pycache__", ignore_errors=True)
 

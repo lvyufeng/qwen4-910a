@@ -13,6 +13,8 @@
 | `qwen4_ascend/mtp_model.py` | MTP draft 模型（1 层 full-attention，共享 target embed/lm_head，加载 `mtp.*` 权重）及 `Qwen4AscendMTP` adapter |
 | `qwen4_ascend/graph_decode.py` | 手工 `aclmdlRIBuildBegin`/`aclmdlRIBindStream`/`aclmdlRIExecuteAsync` 图执行器、裸 `HcclAllReduce`（T=1 decode 图） |
 | `qwen4_ascend/graph_decode_spec.py` | MTP target 固定 `T=k+1` 验证图（GDN/PLE 回滚快照）与 draft 固定 T 图（k=2 时 T=3/T=1 共享 KV） |
+| `qwen4_ascend/fa910a.py` | TBE/TIK QSA flash attention 内核加载、masked/unmasked launch、静态 slot 管理、task-queue 冲刷 |
+| `qwen4_ascend/fa910a/` | C launcher（`qwen4_fa_lib.c`，`rtKernelLaunchWithFlagV2` + `rtArgsEx_t`）、`Makefile`、`build_kernel.py`、预编译 H=2/H=4 masked 内核（`.o/.json`）与 `libqwen4_fa.so` |
 | `qwen4_ascend/ngram_state.py` | 投机解码 host 侧 accepted-token 历史与 PLE ngram context |
 | `qwen4_ascend/sampling_fallback.py` | V2 sampler 的 PyTorch fallback：`gumbel_sample`（greedy device fast path + 确定性 CPU Gumbel 非 greedy）、`apply_temperature`、`post_update`、`gather_block_tables`、`compute_slot_mappings`、`prepare_pos_seq_lens` 等，及 `[qwen4-rt]` profiling 包装 |
 | `qwen4_ascend/__init__.py` | 包入口 |
@@ -27,6 +29,25 @@ python scripts/install_qwen4_vllm.py
 `<site-packages>/vllm_ascend/models/qwen4_910a`，并在
 `vllm/model_executor/models/registry.py` 注册 `Qwen4AscendForCausalLM`（幂等，保留备份）。
 修改 `core.py` / `sampling_fallback.py` / `vllm_model.py` 后需重新执行安装脚本再启动服务。
+安装脚本会同时复制 `fa910a.py` 与 `fa910a/`（含预编译内核和 launcher）。
+
+## TBE/TIK FlashAttention
+
+- target QSA 图内使用带 `attn_mask` 的 masked TBE FA 内核（`NQ=16, N=512,
+  D=256, Br=16, Bc=512`；TP8 为 H=2，TP4 为 H=4）。mask 为 FP16
+  `[1, N/16, NQ=16, 16]`（0=保留，1=屏蔽），每步在第一个 QSA 层构建一次。
+- 910A 上必须用 `rtKernelLaunchWithFlagV2` + `rtArgsEx_t`（每个 launch site
+  固定静态 slot），旧 `rtKernelLaunch` 在 `aclmdlRI` replay 时会读失效 host
+  args 导致 MTE 错误。捕获 raw kernel 前还需冲刷 torch_npu host task queue。
+- 重新构建：
+  ```bash
+  cd patches/qwen4_ascend/fa910a
+  make                                    # 编译 libqwen4_fa.so
+  FA910A_REF_PKG=/data/h3fast/ref/fa_pkg_v1 \
+    python build_kernel.py --heads 2 --masked
+  ```
+  （H=4 同理；`FA910A_REF_PKG` 指向 h3-910a 部署中的 `flash_attention` TBE 包。）
+- 环境变量 `QWEN4_FA910A=0` 可关闭 FA，回退纯 torch QSA attention。
 
 ## W8A8 说明
 
@@ -54,5 +75,6 @@ python scripts/install_qwen4_vllm.py
   和 Engram UVA 的内容为早期设想，实际实现以 `docs/implementation.md` 为准。
 - MTP 默认随 `serve_qwen4_tp8.sh` 开启（`NUM_SPEC_TOKENS=1`）；`SPEC_CONFIG=0` 可关闭，
   `QWEN4_SPEC_GRAPH=0` / `QWEN4_DRAFT_GRAPH=0` 可分别回退 target/draft 图。
+- TBE FA 默认在 target QSA 图内开启（若 `fa910a/` 资产齐全）；`QWEN4_FA910A=0` 回退。
   性能、正确性边界（含 greedy 分支非确定性）与 100 tok/s 目标差距见
   `docs/implementation.md` 3.6 节。

@@ -1,0 +1,28 @@
+{
+    "binFileName":"qwen4_fa_b1_h2_nq16_n512_d256_br16_bc512",
+    "binFileSuffix":".o",
+    "blockDim":2,
+    "coreType":"AiCore",
+    "deterministic":"ignore",
+    "kernelName":"qwen4_fa_b1_h2_nq16_n512_d256_br16_bc512__kernel0",
+    "magic":"RT_DEV_BINARY_MAGIC_ELF",
+    "memoryStamping":[
+        -1,
+        -1
+    ],
+    "opParaSize":0,
+    "parameters":[
+        null,
+        null,
+        null,
+        {
+            "dtype":"float32",
+            "init_value":0.0
+        },
+        {
+            "dtype":"float32",
+            "init_value":0.0
+        }
+    ],
+    "sha256":"b227cf08318169721770eabc03cca9bbdbb055ba93f0bb1e4268bcbbc560c599"
+}

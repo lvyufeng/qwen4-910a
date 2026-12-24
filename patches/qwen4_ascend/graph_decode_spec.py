@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 
 from .graph_decode import KeepOutputs, RawHccl, _Acl
+from . import fa910a as _fa910a
 
 _SHARED_HCCL: RawHccl | None = None
 
@@ -57,6 +58,7 @@ class _GraphBase:
         self._kept_chunks: list[list[torch.Tensor]] = []
         self._last_modes: list[KeepOutputs] = []
         self._captured = False
+        self._capture_stream_raw = 0
         self._sync_each_chunk = os.environ.get(
             "QWEN4_GRAPH_SYNC_EACH_CHUNK", "1"
         ) not in ("0", "false", "False")
@@ -78,6 +80,7 @@ class _GraphBase:
         if rc != 0:
             raise RuntimeError(f"chunk {name}: aclmdlRIBindStream failed: {rc}")
         mode = KeepOutputs()
+        self._capture_stream_raw = int(ps.value or 0)
         with torch.npu.stream(ext):
             mode.__enter__()
             try:
@@ -264,6 +267,83 @@ class SpecTargetGraphRunner(_GraphBase):
                     T, ple.ple_embed_dim, dtype=self.dtype, device=self.device
                 )
                 self.ple_ctx[i] = [ple.eos_token_id] * ple.ngram_ctx_len
+        self._init_fa()
+
+    def _init_fa(self) -> None:
+        self._fa = _fa910a.Fa910a.get()
+        self._fa_layers: dict[int, dict[str, Any]] = {}
+        self._fa_shared: dict[int, dict[str, Any]] = {}
+        self._fa_mask_nz: torch.Tensor | None = None
+        if self._fa is None or self.dtype != torch.float16 or self.T > 16:
+            return
+        pad = self.decode_kv_pad
+        if pad != _fa910a.FA_N:
+            return
+        for i, layer in enumerate(self.text.layers):
+            qsa = layer.self_attn
+            if qsa is None:
+                continue
+            H = int(qsa.local_heads)
+            kv_heads = int(qsa.local_kv_heads)
+            D = int(qsa.head_dim)
+            if (
+                D != _fa910a.FA_D
+                or H not in (2, 4)
+                or kv_heads <= 0
+                or H % kv_heads != 0
+            ):
+                continue
+            try:
+                self._fa.kernel(H, masked=True)
+            except Exception:
+                continue
+            d16, n16 = D // 16, pad // 16
+            if H not in self._fa_shared:
+                o_nz = torch.zeros(
+                    1, H, d16, 1, 16, 16, dtype=self.dtype, device=self.device
+                )
+                l_buf = torch.zeros(
+                    1, H, _fa910a.FA_NQ, dtype=torch.float32, device=self.device
+                )
+                out = torch.zeros(
+                    self.T, H, D, dtype=self.dtype, device=self.device
+                )
+                tail_rows = _fa910a.FA_NQ - self.T
+                self._fa_shared[H] = {
+                    "o_nz": o_nz,
+                    "l": l_buf,
+                    "out": out,
+                    "zero_q_tail": torch.zeros(
+                        1, H, tail_rows, D, dtype=self.dtype, device=self.device
+                    ),
+                }
+            self._fa_layers[i] = {
+                "H": H,
+                "kv_heads": kv_heads,
+                "D": D,
+                "d16": d16,
+                "n16": n16,
+                "gqa": H // kv_heads,
+                "slots": self._fa.alloc_slots(1),
+            }
+        if self._fa_layers:
+            n16 = pad // 16
+            self._fa_mask_nz = torch.zeros(
+                1, n16, _fa910a.FA_NQ, 16,
+                dtype=torch.float16, device=self.device,
+            )
+            self._fa_key_pos = torch.arange(
+                pad, dtype=torch.long, device=self.device
+            ).view(1, 1, pad)
+            self._fa_row_q = torch.arange(
+                _fa910a.FA_NQ, dtype=torch.long, device=self.device
+            ).view(1, _fa910a.FA_NQ, 1)
+            self._fa_first_layer = min(self._fa_layers)
+            print(
+                f"[qwen4-fa910a] target T={self.T} FA layers="
+                f"{sorted(self._fa_layers)}",
+                flush=True,
+            )
 
     # ---- state transfer -------------------------------------------------
     def mark_eager(self) -> None:
@@ -465,7 +545,114 @@ class SpecTargetGraphRunner(_GraphBase):
         out = F.linear(o_norm.reshape(T, -1), gdn.out_proj.weight)
         return self.tp.all_reduce(out)
 
+    def _qsa_forward_graph_fa(self, layer_idx: int) -> torch.Tensor:
+        layer = self.text.layers[layer_idx]
+        qsa = layer.self_attn
+        T = self.T
+        x = self._attn_input
+        st = self._fa_layers[layer_idx]
+        H = st["H"]
+        D = st["D"]
+        gqa = st["gqa"]
+        d16 = st["d16"]
+        n16 = st["n16"]
+        sh = self._fa_shared[H]
+        q_out = qsa.local_heads * 2 * qsa.head_dim
+        kv_out = qsa.local_kv_heads * qsa.head_dim
+        qkv = F.linear(x, qsa._fused_qkv_weight())
+        q_flat, k_flat, v_flat = qkv.split([q_out, kv_out, kv_out], dim=-1)
+        q_gate = q_flat.view(T, qsa.local_heads, 2 * qsa.head_dim)
+        q, gate = q_gate.chunk(2, dim=-1)
+        k = k_flat.view(T, qsa.local_kv_heads, qsa.head_dim)
+        v = v_flat.view(T, qsa.local_kv_heads, qsa.head_dim)
+        q = qsa.q_norm(q)
+        k = qsa.k_norm(k)
+        q, k = qsa._apply_rope(q, k, self.positions_buf)
+
+        kb = self.kv_k[layer_idx]
+        vb = self.kv_v[layer_idx]
+        for t in range(T):
+            row_sel = (self._row_index == (self.comp_buf + t)).view(-1, 1, 1)
+            kb.copy_(torch.where(row_sel, k[t : t + 1], kb))
+            vb.copy_(torch.where(row_sel, v[t : t + 1], vb))
+
+        o_nz = sh["o_nz"]
+        l_buf = sh["l"]
+        out = sh["out"]
+        pad = self.decode_kv_pad
+
+        if layer_idx == self._fa_first_layer:
+            allowed = (self._fa_row_q < T) & (
+                self._fa_key_pos
+                <= (self.comp_buf.view(1, 1, 1) + self._fa_row_q)
+            )
+            mask_nd = (~allowed).to(torch.float16)
+            mask_nz = (
+                mask_nd.reshape(1, _fa910a.FA_NQ, n16, 16)
+                .permute(0, 2, 1, 3)
+                .contiguous()
+            )
+            self._fa_mask_nz.copy_(mask_nz)
+
+        k_exp = kb.repeat_interleave(gqa, dim=1)
+        v_exp = vb.repeat_interleave(gqa, dim=1)
+        k_nz = (
+            k_exp.permute(1, 0, 2)
+            .reshape(H, n16, 16, d16, 16)
+            .permute(0, 3, 1, 2, 4)
+            .contiguous()
+            .unsqueeze(0)
+        )
+        v_nz = (
+            v_exp.permute(1, 0, 2)
+            .reshape(H, n16, 16, d16, 16)
+            .permute(0, 3, 1, 2, 4)
+            .contiguous()
+            .unsqueeze(0)
+        )
+        q_scaled = (q * qsa.scale).permute(1, 0, 2).unsqueeze(0)
+        if self._fa_shared[H]["zero_q_tail"].shape[2] > 0:
+            q_nd = torch.cat([q_scaled, sh["zero_q_tail"]], dim=2)
+        else:
+            q_nd = q_scaled
+        q_nz = (
+            q_nd.reshape(1, H, 1, 16, d16, 16)
+            .permute(0, 1, 4, 2, 3, 5)
+            .contiguous()
+        )
+        stream_ptr = int(getattr(self, "_capture_stream_raw", 0) or 0)
+        # torch_npu queues ops on the host; flush them onto the capture
+        # stream before issuing the raw TBE kernel so model-RI records the
+        # kernel after its input-writing torch nodes.
+        _fa910a.flush_task_queue(self.device)
+        self._fa.launch(
+            int(st["slots"][0]),
+            H,
+            int(q_nz.data_ptr()),
+            int(k_nz.data_ptr()),
+            int(v_nz.data_ptr()),
+            int(o_nz.data_ptr()),
+            int(l_buf.data_ptr()),
+            stream_ptr,
+            mask_ptr=int(self._fa_mask_nz.data_ptr()),
+            masked=True,
+        )
+        o_nd = (
+            o_nz.permute(0, 1, 3, 4, 2, 5)
+            .contiguous()
+            .view(H, _fa910a.FA_NQ, D)
+        )
+        for t in range(T):
+            out_t = (
+                o_nd[:, t, :].float() * torch.sigmoid(gate[t].float())
+            ).to(x.dtype)
+            out[t].copy_(out_t)
+        y = F.linear(out.reshape(T, -1), qsa.o_proj.weight)
+        return self.tp.all_reduce(y)
+
     def _qsa_forward_graph(self, layer_idx: int) -> torch.Tensor:
+        if layer_idx in self._fa_layers:
+            return self._qsa_forward_graph_fa(layer_idx)
         layer = self.text.layers[layer_idx]
         qsa = layer.self_attn
         T = self.T

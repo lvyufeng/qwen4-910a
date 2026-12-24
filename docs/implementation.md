@@ -258,6 +258,7 @@ fast path：
   | `QWEN4_DRAFT_GRAPH` | `1` | `0` 关闭 draft 固定 T 图 |
   | `QWEN4_MTP_DEBUG` | `0` | 打开 MTP 调试打印（会显著拖慢） |
   | `QWEN4_GRAPH_SYNC_EACH_CHUNK` | `1` | 每 chunk 同步一次；关闭可减少同步开销但需验证 |
+  | `QWEN4_FA910A` | `1` | `0` 关闭 target QSA 的 TBE/TIK flash attention，回退纯 torch attention |
 
 #### 3.6.2 真机性能（TP8，FP16，greedy，单请求）
 
@@ -265,17 +266,19 @@ fast path：
 |---|---|---|---|---|---|
 | 旧非 MTP eager（3.1 节基线） | wall ~4 s | — | 0.30–0.32 s | ~3.9–4.0 tok/s | 25–46 s |
 | MTP eager（k=1，未开图） | wall ~3.02 s（~5.3 tok/s） | — | — | ~5.3 tok/s | — |
-| **MTP + target/draft 图，k=1（默认）** | **wall 0.94 s**（avg_tpot 58 ms/chunk，10 chunks） | **1.375–1.419 s → 22.55–23.27 tok/s** | **0.396–0.449 s** | **30.97–31.47 tok/s** | **约 89 s**（含建图/编译） |
+| MTP + target/draft 图，k=1（关闭 TBE FA） | wall 0.94 s（avg_tpot 58 ms/chunk，10 chunks） | 1.334–1.367 s → 23.39–24.00 tok/s | 0.40–0.45 s | 30.97–31.47 tok/s | 约 86–89 s（含建图/编译） |
+| **MTP + 图 + TBE FA，k=1（当前默认）** | — | **1.33–1.46 s → 21.9–24.1 tok/s（中位 ~22.9）** | **0.38–0.43 s** | **30.9–32.8 tok/s（中位 ~32.8）** | **约 99 s**（含 FA 新算子编译） |
 | MTP + 图，k=2（`NUM_SPEC_TOKENS=2`） | — | 1.392–1.454 s → 22.01–22.98 tok/s | 0.446–0.474 s | 30.40–30.75 tok/s | 约 87 s |
 
 - k=2 下每步可接受 2–3 个 token（典型 acceptance 2.4/step），但 target T=3 图
   replay 41 ms（T=2 为 35 ms），总吞吐与 k=1 基本持平，因此**默认仍为 k=1**。
-- 16 token 流式 `bench_qwen4.py` 的 `total_chunks=10`（每 chunk 可含多个 token），
-  所以其 `throughput_tps`（按 chunks 计）会低估真实 tokens/s；上表 32 token 数据用
-  `/v1/completions` 的 `usage.completion_tokens` 计算。
+- 16 token 流式 `bench_qwen4.py` 的 `total_chunks=10`（每 chunk 可含多个 token）；
+  早期版本按 chunks 统计会低估真实 tokens/s，现已改为按
+  `/v1/completions` 的 `usage.completion_tokens` 计算（`--non-stream` 可测非流式）。
+  上表 32 token 数据均按 `usage.completion_tokens` 计算。
 - **未达到单路 >100 tok/s（<10 ms/token）目标**：k=1 稳态单步约 58 ms，其中
-  target 图执行 **35 ms**（40 层 MoE/线性 + 10 层 QSA fp32 attention，T=2 行，
-  纯 torch 核心在 910A 上无法进一步摊薄）、target `compute_logits` 3.5 ms、
+  target 图执行 **约 33 ms**（启用 TBE FA 后；关闭 FA 为 35.1 ms；主体仍是 40 层
+  MoE/线性，10 层 QSA attention 只占约 2 ms 可优化空间）、target `compute_logits` 3.5 ms、
   rejection 1.4 ms、post_update 1.8 ms、draft 图 2–4.5 ms、其余 host/调度约
   10–15 ms。要突破 100 tok/s 必须进一步降低 target 图 device 时间（TBE FA / MoE
   融合 / 更低精度算子）并把 host 与 target 执行流水化；仅靠当前图捕获与 k=1/2
@@ -330,8 +333,8 @@ fast path：
 # 默认：MTP k=1 + target/draft 图
 NUM_SPEC_TOKENS=1 bash scripts/serve_qwen4_tp8.sh > /data/qwen4_tp8_mtp.log 2>&1 &
 
-# 暖机 + 32 token 吞吐（用 usage.completion_tokens 计，避免 bench_qwen4 的 chunks 口径问题）
-python /tmp/bench_tps.py 32
+# 暖机 + 32 token 吞吐（bench_qwen4.py 已按 usage.completion_tokens 统计，非流式用 --non-stream）
+python scripts/bench_qwen4.py --non-stream --max-tokens 32
 
 # 验证图捕获与 MTP 路径
 python scripts/test_spec_graph_tiny.py target 2
@@ -342,6 +345,83 @@ python scripts/test_spec_graph_tiny.py draft
 QWEN4_SPEC_GRAPH=0 QWEN4_DRAFT_GRAPH=0 NUM_SPEC_TOKENS=1 bash scripts/serve_qwen4_tp8.sh ...
 SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
 ```
+
+### 3.7 TBE/TIK FlashAttention 集成（QSA，2026-12-25）
+
+- **内核与布局**：参考 h3-910a 的 TBE/TIK flash attention 包，编译
+  `B=1, NQ=16, N=512, D=256, Br=16, Bc=512` 的 QSA 内核：
+  - `H=2` 用于 TP8（每 rank 2 个本地 Q head、1 个本地 KV head）；
+  - `H=4` 用于 TP4（每 rank 4 个本地 Q head、1 个 KV head）；
+  - 使用带 `attn_mask` 的 **masked 变体**（`*_mask.o`），mask 布局为
+    `[1, N/16, NQ=16, 16]` FP16，0=保留、1=屏蔽；内核内部按
+    `Sij += mask * (-10000)` 处理。
+- **修复 model RI capture 下 TBE kernel replay 失败**：legacy `rtKernelLaunch`
+  在 `aclmdlRI` 捕获后 replay 报 MTE 无效 GM 地址（args 位于 host 失效地址）；
+  改用 `rtKernelLaunchWithFlagV2` + `rtArgsEx_t`（每个 launch site 固定一个静态
+  args slot），捕获/重放与多次输入更新均验证正确。实现见
+  `patches/qwen4_ascend/fa910a/qwen4_fa_lib.c`，Python 加载器为
+  `patches/qwen4_ascend/fa910a.py`。
+- **target 图内集成**：`SpecTargetGraphRunner._qsa_forward_graph_fa` 按以下顺序
+  执行每个 QSA 层：
+  1. 沿用原有 ND KV cache 的按行 `torch.where` 更新（对 GQA 用
+     `repeat_interleave` 展开到本地 Q head 数）；
+  2. 把整个 KV 窗口用 `permute/reshape/permute/contiguous` 转成 NZ 布局（不再
+     使用 `scatter_` / `masked_fill_` / `index_select`，见下方“踩坑”）；
+  3. 把 `T` 行 query 打包进 `NQ=16` 的前 `T` 行（其余行用静态零张量 `cat`）；
+  4. **每个 replay 只在第一个 QSA 层（layer 3）构建一次 mask**：
+     `allowed = (row_q < T) & (key_pos <= comp + row_q)`，取反转 FP16 后
+     reshape/permute 为 `[1, N/16, NQ, 16]`；后续 QSA 层直接复用同一静态 buffer；
+  5. 每个 QSA 层只发 **1 次** masked FA kernel（`NQ=16` 中前 `T` 行全部有效，
+     mask 同时处理 causal 和 padding），因此**不需要**之前非 masked 方案的
+     `pad` 校正，也不需要 `l` 修正；
+  6. 输出转回 `[H, NQ, D]` 后按 `t` 取前 `T` 行乘 gate、写回 `out`，再做
+     `o_proj` 和 TP all-reduce。
+  - 张量 `q/k/v` 的 NZ buffer 是捕获期间产生的临时张量，由 `KeepOutputs`
+    持有到 replay 生命周期；每个 launch site 使用独立的 C slot。
+  - 捕获时在 raw `rtKernelLaunchWithFlagV2` 之前调用
+    `fa910a.flush_task_queue()`（对 default stream 做一次同步，冲刷 torch_npu
+    的 host task queue），保证 model RI 中 raw kernel 记录在写输入张量的 torch
+    节点之后；已在 `TASK_QUEUE_ENABLE=2` 下验证。
+- **踩坑与规避**：
+  - 在 capture 内用 `torch.tensor([comp+t])` 动态创建设备张量不可靠（host→device
+    copy 在 model stream 上被拒/行为异常）；统一用静态 `comp_buf` 计算 `p`。
+  - 大张量 `scatter_` / `masked_fill_` / `index_select` 在 910A model stream replay
+    下可能落到 AICPU（`ScatterElements`/`GatherV2`），出现 AICPU 错误或错误结果；
+    改用 `torch.where` + `repeat_interleave` + `permute/contiguous` + `cat`，
+    并依赖 masked kernel 做因果/padding 屏蔽。
+  - 非 contiguous 切片的 `.copy_` 可能触发 `ViewCopy` 的 host→device memcpy，
+    model stream 不支持；避免对非 contiguous view 做 copy。
+  - 非 masked 方案用 `o * exp(l)/(exp(l)-pad)` 做 padding 校正；当有效长度只有
+    5–10 时 `l` 的 FP16 内部累计误差会被放大 ~50–100 倍（tiny 模型
+    `max_diff ~2.1e-2`）。masked kernel 直接排除 padding，tiny 模型
+    `max_diff` 降到 **1.95e-3**，并且少掉一半 KV 转换和一半 kernel launch。
+- **验证**：
+  - `scripts/test_fa910a_kernel.py`：H=2 `worst_abs_diff=1.18e-4`，
+    H=4 `worst_abs_diff=1.27e-4`（含 masked 尾部随机垃圾）。
+  - `scripts/test_fa_qsa_tiny.py`：真实 QSA layout（H=4、GQA=2、head_dim=256、
+    pad=512）的 2 层模型，T=2 target 图 vs eager 参考，包含回滚场景，
+    `worst=1.953e-3`（PASS）。
+  - 原有 `scripts/test_spec_graph_tiny.py`（tiny 模型 QSA 走 torch fallback）
+    仍 `PASS`；`tests/test_core.py` / `tests/test_sampling_fastpaths.py` 未受
+    影响。
+- **真机性能（TP8，FP16，greedy，单请求）**：
+  - target 图执行（`/tmp/qwen4_profile_on` 采集）：**启用 masked FA 中位约
+    33.0 ms**（20 个样本典型 32.8–33.5 ms，个别 34.5/37.8/44.0 ms），关闭 FA
+    为 **35.1 ms**，旧非 masked FA（padding 校正）为 **36.9 ms**；即 masked FA
+    相对关闭 FA 约省 **2.1 ms/step（~6%）**，相对非 masked 方案省约 3.9 ms。
+  - 端到端 32 token（`usage.completion_tokens` 口径）：非流式
+    **21.9–24.1 tok/s**（13 个样本中位约 22.9）；流式暖 TTFT **0.38–0.43 s**，
+    decode 段 **30.9–32.8 tok/s**（6 个样本中位约 32.8，较无 FA 时的
+    30.97–31.47 略升）。端到端非流式受 MTP acceptance / 分支翻转影响波动较大，
+    与关闭 FA 的 23.4–24.0 tok/s 在噪声范围内；target 图 device 时间下降是更
+    直接的口径。
+  - 首次冷请求约 **99 s**（比关闭 FA 多约 13 s，用于新图/算子编译）；暖请求
+    TTFT 与关闭 FA 持平。
+- **开关与限制**：`QWEN4_FA910A=0` 可完全回退纯 torch QSA；当前 FA 只接在
+  target QSA 上，draft 1 层 QSA 仍走 torch（draft 图执行约 2.4 ms，收益有限），
+  T=1 非 MTP 图也未接入；仓库已随附预编译的 H=2/H=4 `.o/.json` 内核与
+  `libqwen4_fa.so`，重建需要 h3-910a 的 `flash_attention` TBE 包（见
+  `fa910a/Makefile` 与 `fa910a/build_kernel.py`）。
 
 ## 4. 已知限制与后续方向
 
@@ -374,10 +454,10 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
    仍有约 3–4× 差距。主要受 target 图 35 ms/step（40 层纯 torch MoE/线性 +
    QSA fp32 attention）限制；TBE/TIK FA 原型在 model RI 捕获下 replay 报
    MTE 无效 GM 地址，尚未集成。后续方向：TBE FA、MoE/线性算子融合、host 与
-   target 执行重叠、图内多步/更深的 MTP 验证。
+  target 执行重叠、图内多步/更深的 MTP 验证。
 10. **MTP greedy 分支非确定性**：MTP + 图路径下同一 prompt 重复运行仍可能出现
     "Germany is Berlin" / "Spain is Madrid" 等正确但非预期的分支翻转（详见 3.6.4）；
-    旧非 MTP 也有类似近 tie 翻转，但 MTP 路径频率更高，根因尚未完全定位。
+  旧非 MTP 也有类似近 tie 翻转，但 MTP 路径频率更高，根因尚未完全定位。
 
 ## 5. 复现命令
 
@@ -394,7 +474,7 @@ python scripts/install_qwen4_vllm.py
 ADDITIONAL_CONFIG='{"enable_cpu_binding": false}' \
   bash scripts/serve_qwen4_tp8.sh > /data/qwen4_real_serve.log 2>&1 &
 # 3b) 32 token 吞吐（usage.completion_tokens 口径）与关闭 MTP
-python /tmp/bench_tps.py 32
+python scripts/bench_qwen4.py --non-stream --max-tokens 32
 SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh > /data/qwen4_real_serve.log 2>&1 &
 
 # 4) TP4 × 2：两个副本都用 FP16

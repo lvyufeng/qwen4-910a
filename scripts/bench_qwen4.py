@@ -43,12 +43,15 @@ def one_request(
             body = json.loads(resp.read().decode())
             t1 = time.perf_counter()
             choice = body["choices"][0]
+            ct = body.get("usage", {}).get("completion_tokens", max_tokens)
             return {
+                "ttft_s": t1 - t0,
                 "latency_s": t1 - t0,
+                "tpot_s": float("nan"),
+                "chunks": 1,
+                "completion_tokens": ct,
                 "text": choice["text"],
-                "completion_tokens": body.get("usage", {}).get(
-                    "completion_tokens", max_tokens
-                ),
+                "decode_tps": (ct / (t1 - t0)) if (t1 - t0) > 0 else 0.0,
             }
         for raw in resp:
             line = raw.decode("utf-8", errors="ignore").strip()
@@ -80,9 +83,10 @@ def one_request(
     n_tokens = len(times)
     if usage and usage.get("completion_tokens"):
         n_tokens = usage["completion_tokens"]
+    decode_elapsed = times[-1] - first_t if len(times) > 1 else 0.0
     tpot = (
-        (times[-1] - first_t) / (len(times) - 1)
-        if len(times) > 1
+        decode_elapsed / (n_tokens - 1)
+        if n_tokens > 1 and decode_elapsed > 0
         else float("nan")
     )
     return {
@@ -92,8 +96,8 @@ def one_request(
         "chunks": len(times),
         "completion_tokens": n_tokens,
         "text": "".join(text_parts),
-        "decode_tps": (len(times) - 1) / (times[-1] - first_t)
-        if len(times) > 1
+        "decode_tps": (n_tokens - 1) / decode_elapsed
+        if n_tokens > 1 and decode_elapsed > 0
         else 0.0,
     }
 
@@ -165,16 +169,23 @@ def main():
         wall = time.perf_counter() - t0
         ok = [o for o in outs if o and "error" not in o]
         if ok:
-            avg_tpot = statistics.mean(o["tpot_s"] for o in ok if o["tpot_s"] == o["tpot_s"])
+            tpots = [o["tpot_s"] for o in ok if o["tpot_s"] == o["tpot_s"]]
+            avg_tpot = statistics.mean(tpots) if tpots else float("nan")
             avg_ttft = statistics.mean(o["ttft_s"] for o in ok)
-            total_tokens = sum(o["chunks"] for o in ok)
+            total_tokens = sum(o["completion_tokens"] for o in ok)
+            total_chunks = sum(o["chunks"] for o in ok)
+            avg_decode_tps = statistics.mean(
+                o["decode_tps"] for o in ok if o.get("decode_tps")
+            ) if any(o.get("decode_tps") for o in ok) else 0.0
             results.append(
                 {
                     "round": r,
                     "wall_s": wall,
                     "avg_ttft_s": avg_ttft,
                     "avg_tpot_s": avg_tpot,
-                    "total_chunks": total_tokens,
+                    "avg_decode_tps": avg_decode_tps,
+                    "total_completion_tokens": total_tokens,
+                    "total_chunks": total_chunks,
                     "throughput_tps": total_tokens / wall if wall else 0,
                     "sample_text": ok[0]["text"][:120],
                 }
@@ -183,11 +194,19 @@ def main():
         else:
             print("round", r, "all failed:", outs, flush=True)
     if results:
+        tpots = [
+            x["avg_tpot_s"]
+            for x in results
+            if x["avg_tpot_s"] == x["avg_tpot_s"]
+        ]
         print(
             "summary:",
             json.dumps(
                 {
-                    "avg_tpot_s": statistics.mean(x["avg_tpot_s"] for x in results),
+                    "avg_tpot_s": statistics.mean(tpots) if tpots else float("nan"),
+                    "avg_decode_tps": statistics.mean(
+                        x["avg_decode_tps"] for x in results
+                    ),
                     "avg_throughput_tps": statistics.mean(
                         x["throughput_tps"] for x in results
                     ),
