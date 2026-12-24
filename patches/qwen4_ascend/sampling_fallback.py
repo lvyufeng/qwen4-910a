@@ -24,6 +24,11 @@ from typing import Any
 
 import torch
 
+try:
+    from .ngram_state import update_from_step
+except ImportError:  # pragma: no cover - standalone test import
+    from ngram_state import update_from_step
+
 
 _PROFILE_TOGGLE = "/tmp/qwen4_profile_on"
 
@@ -86,10 +91,10 @@ def gumbel_sample_torch(
     logits_cache_col: torch.Tensor | None = None,
     use_fp64: bool = False,
 ) -> torch.Tensor:
-    if logits_cache is not None:
-        raise NotImplementedError(
-            "the 910A torch sampling fallback does not support logits_cache"
-        )
+    # ``logits_cache`` is only consumed by vLLM's probabilistic rejection
+    # sampler.  The 910A torch rejection sampler below only needs the sampled
+    # token ids, so the cache can be ignored instead of failing.
+    del logits_cache, logits_cache_col
     num_tokens = logits.shape[0]
     if num_tokens == 0:
         return torch.empty(0, dtype=torch.int64, device=logits.device)
@@ -217,6 +222,220 @@ def get_num_sampled_and_rejected_torch(
     nr = num_logits - ns.to(torch.long)
     nr = torch.where(is_chunked, torch.zeros_like(nr), nr)
     return ns.to(dtype), nr.to(dtype)
+
+
+def rejection_sample_torch(
+    target_logits: torch.Tensor,
+    draft_logits: torch.Tensor | None,
+    draft_sampled: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    pos: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: torch.Tensor,
+    num_speculative_steps: int,
+    synthetic_conditional_rates: torch.Tensor | None = None,
+    use_fp64: bool = False,
+    use_block_verification: bool = False,
+    contexts: torch.Tensor | None = None,
+    watermarking: torch.Tensor | None = None,
+    watermark_key: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-torch V2 rejection sampler for 910A (greedy exact, random best-effort).
+
+    The layout follows vLLM V2's ``rejection_sampler_utils.rejection_sample``:
+    each request owns ``cu_num_logits[r+1] - cu_num_logits[r]`` target rows.
+    For k speculative draft tokens there are k+1 target rows; target row i
+    verifies the draft token stored in ``draft_sampled`` at row i+1, and the
+    last row provides the bonus token when every draft token is accepted.
+    """
+    del (
+        draft_logits,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        synthetic_conditional_rates,
+        use_fp64,
+        use_block_verification,
+        contexts,
+        watermarking,
+        watermark_key,
+    )
+    num_reqs = int(cu_num_logits.shape[0]) - 1
+    if os.environ.get("QWEN4_MTP_DEBUG", "0") not in ("0", "false", "False"):
+        print(
+            f"[qwen4-mtp] rejection start reqs={num_reqs} "
+            f"logits={tuple(target_logits.shape)} "
+            f"cu={cu_num_logits.detach().to('cpu').tolist()}",
+            flush=True,
+        )
+    device = target_logits.device
+    sampled = torch.full(
+        (num_reqs, num_speculative_steps + 1),
+        -1,
+        dtype=draft_sampled.dtype,
+        device=device,
+    )
+    num_sampled = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+    if num_reqs == 0:
+        return sampled, num_sampled
+
+    cu = [int(v) for v in cu_num_logits.detach().to("cpu").tolist()]
+    idx = [int(v) for v in idx_mapping.detach().to("cpu").tolist()]
+    temp = [float(v) for v in temperature.detach().to("cpu").tolist()]
+    seeds = [
+        int(v) & 0x7FFFFFFFFFFFFFFF
+        for v in seed.detach().to("cpu").tolist()
+        for _ in range(1)
+    ]
+    pos_cpu = [int(v) for v in pos.detach().to("cpu").tolist()]
+    draft_cpu = [int(v) for v in draft_sampled.detach().to("cpu").tolist()]
+
+    # Greedy rows only need argmax; compute the whole matrix on device once.
+    greedy_needed = any(
+        temp[idx[r]] == 0.0 for r in range(num_reqs)
+    )
+    argmax_cpu = (
+        target_logits.argmax(dim=-1).detach().to("cpu").tolist()
+        if greedy_needed
+        else None
+    )
+
+    out_rows: list[list[int]] = []
+    counts: list[int] = []
+    force_reject = os.path.exists("/tmp/qwen4_force_reject")
+    force_no_bonus = os.path.exists("/tmp/qwen4_no_bonus")
+    dbg_spec = os.path.exists("/tmp/qwen4_dbg_spec")
+    for r in range(num_reqs):
+        start = cu[r]
+        end = cu[r + 1]
+        n = end - start
+        row = [-1] * (num_speculative_steps + 1)
+        req_state = idx[r]
+        is_greedy = temp[req_state] == 0.0
+        if n <= 1:
+            if n == 1:
+                if is_greedy:
+                    row[0] = int(argmax_cpu[start])
+                else:
+                    logits_row = target_logits[start].float()
+                    probs = torch.softmax(logits_row, dim=-1).to("cpu")
+                    gen = torch.Generator(device="cpu")
+                    gen.manual_seed(
+                        (seeds[req_state] + (pos_cpu[start] + 1) * 0x9E3779B9)
+                        & 0x7FFFFFFFFFFFFFFF
+                    )
+                    u = torch.rand((), generator=gen)
+                    row[0] = int(torch.searchsorted(probs.cumsum(-1), u).item())
+                counts.append(1)
+                update_from_step(
+                    req_state,
+                    int(pos_cpu[start]),
+                    row,
+                    1,
+                    int(draft_cpu[start]),
+                )
+            else:
+                counts.append(0)
+            out_rows.append(row)
+            continue
+        k = n - 1
+        n_accepted = 0
+        for i in range(k):
+            draft_tok = draft_cpu[start + i + 1]
+            if is_greedy:
+                target_tok = int(argmax_cpu[start + i])
+                if (not force_reject) and draft_tok == target_tok:
+                    row[i] = draft_tok
+                    n_accepted = i + 1
+                    continue
+                row[i] = target_tok
+                n_accepted = i + 1
+                break
+            # Random sampling: the draft distribution is treated as a
+            # one-hot delta on the drafted token (the default MTP path).
+            logits_row = target_logits[start + i].float()
+            probs = torch.softmax(logits_row, dim=-1).to("cpu")
+            gen = torch.Generator(device="cpu")
+            gen.manual_seed(
+                (
+                    seeds[req_state]
+                    + (pos_cpu[start + i] + 1) * 0xBF58476D1CE4E5B9
+                )
+                & 0x7FFFFFFFFFFFFFFF
+            )
+            u = float(torch.rand((), generator=gen).clamp_(1e-7, 1 - 1e-7))
+            p_draft = float(probs[draft_tok].item())
+            if u < p_draft:
+                row[i] = draft_tok
+                n_accepted = i + 1
+                continue
+            # Reject: sample from the residual distribution.
+            residual = probs.clone()
+            residual[draft_tok] = 0.0
+            total = float(residual.sum().item())
+            if total <= 0.0:
+                row[i] = int(probs.argmax().item())
+            else:
+                residual /= total
+                u2 = float(torch.rand((), generator=gen))
+                row[i] = int(
+                    torch.searchsorted(residual.cumsum(-1), u2).item()
+                )
+            n_accepted = i + 1
+            break
+        else:
+            # All draft tokens accepted: sample/argmax the bonus row.
+            if force_no_bonus:
+                pass
+            elif is_greedy:
+                row[k] = int(argmax_cpu[end - 1])
+                n_accepted = k + 1
+            else:
+                bonus_idx = end - 1
+                probs = torch.softmax(
+                    target_logits[bonus_idx].float(), dim=-1
+                ).to("cpu")
+                gen = torch.Generator(device="cpu")
+                gen.manual_seed(
+                    (
+                        seeds[req_state]
+                        + (pos_cpu[bonus_idx] + 1) * 0x94D049BB133111EB
+                    )
+                    & 0x7FFFFFFFFFFFFFFF
+                )
+                u = float(torch.rand((), generator=gen))
+                row[k] = int(torch.searchsorted(probs.cumsum(-1), u).item())
+                n_accepted = k + 1
+        if dbg_spec:
+            print(
+                f"[qwen4-spec] start={start} end={end} pos={pos_cpu[start:end]} "
+                f"draft={draft_cpu[start:end]} argmax={argmax_cpu[start:end]} "
+                f"row={row[:max(n_accepted, 1)]} counts={n_accepted} "
+                f"force_reject={force_reject} no_bonus={force_no_bonus}",
+                flush=True,
+            )
+        update_from_step(
+            req_state,
+            int(pos_cpu[start]),
+            row,
+            n_accepted,
+            int(draft_cpu[start]),
+        )
+        out_rows.append(row)
+        counts.append(n_accepted)
+
+    sampled = torch.tensor(
+        out_rows, dtype=draft_sampled.dtype, device=device
+    )
+    num_sampled = torch.tensor(counts, dtype=torch.int32, device=device)
+    if os.environ.get("QWEN4_MTP_DEBUG", "0") not in ("0", "false", "False"):
+        print(
+            f"[qwen4-mtp] rejection done counts={counts}",
+            flush=True,
+        )
+    return sampled, num_sampled
 
 
 # ---------------------------------------------------------------------------
@@ -461,65 +680,90 @@ def post_update_torch(
             )
             num_computed_tokens.scatter_(0, u_idx, new)
         return
-    idx = [int(v) for v in idx_mapping.detach().cpu().tolist()]
-    ns = [int(v) for v in num_sampled.detach().cpu().tolist()]
-    nr = [int(v) for v in num_rejected.detach().cpu().tolist()]
-    qsl = (
-        [int(v) for v in query_start_loc.detach().cpu().tolist()]
-        if query_start_loc is not None
-        else None
-    )
-    total_vals = [int(v) for v in total_len.detach().cpu().tolist()]
-    computed_vals = [
-        int(v) for v in num_computed_tokens.detach().cpu().tolist()
-    ]
+    # Speculative decode path: sampled_tokens is [num_reqs, num_spec_steps + 1].
+    # Keep this fully vectorized on device -- the old Python loop did several
+    # D2H syncs per decode step, which dominated the MTP step time.
+    num_reqs = idx_mapping.shape[0]
+    if sampled_tokens.ndim != 2:
+        sampled_tokens = sampled_tokens.reshape(num_reqs, -1)
+    max_sampled = sampled_tokens.shape[1]
+    device = idx_mapping.device
+
+    idx = idx_mapping.to(torch.long)
+    safe_idx = idx.clamp_min(0)
+    valid = idx >= 0
+    ns = num_sampled[:num_reqs].to(torch.long).clamp_min(0)
+    nr = num_rejected[:num_reqs].to(torch.long)
+
     last_sampled_flat = last_sampled_tokens.reshape(-1)
-    last_vals = [int(v) for v in last_sampled_flat.detach().cpu().tolist()]
-    for b, req_idx in enumerate(idx):
-        if req_idx < 0:
+    old_total = total_len.index_select(0, safe_idx).to(torch.long)
+    max_len = all_token_ids.shape[1]
+    flat_all = all_token_ids.reshape(-1)
+    row_ids = torch.arange(num_reqs, dtype=torch.long, device=device)
+
+    for j in range(max_sampled):
+        write_mask = valid & (ns > j)
+        rows = write_mask.nonzero(as_tuple=False).squeeze(-1)
+        if rows.numel() == 0:
             continue
-        count = ns[b]
-        total_len_val = total_vals[req_idx]
-        if count > 0:
-            tokens = sampled_tokens[b, :count]
-            token_list = [int(v) for v in tokens.detach().cpu().tolist()]
-            last_vals[req_idx] = token_list[-1]
-            all_token_ids[
-                req_idx, total_len_val : total_len_val + count
-            ].copy_(tokens.to(dtype=all_token_ids.dtype))
-            total_vals[req_idx] = total_len_val + count
-            if output_bin_counts is not None and token_list:
-                row = output_bin_counts[req_idx]
-                tok_t = torch.tensor(
-                    token_list, dtype=torch.long, device=row.device
-                )
-                row.index_add_(
-                    0, tok_t, torch.ones_like(tok_t, dtype=row.dtype)
-                )
-        query_len = 0 if qsl is None else qsl[b + 1] - qsl[b]
-        computed_delta = query_len - nr[b]
-        if computed_delta != 0:
-            computed_vals[req_idx] = computed_vals[req_idx] + computed_delta
-    if total_vals != [int(v) for v in total_len.detach().cpu().tolist()]:
-        total_len.copy_(
-            torch.tensor(total_vals, dtype=total_len.dtype, device=total_len.device)
-        )
-    if computed_vals != [
-        int(v) for v in num_computed_tokens.detach().cpu().tolist()
-    ]:
-        num_computed_tokens.copy_(
-            torch.tensor(
-                computed_vals,
-                dtype=num_computed_tokens.dtype,
-                device=num_computed_tokens.device,
+        r_idx = idx.index_select(0, rows)
+        toks = sampled_tokens[rows, j].to(all_token_ids.dtype)
+        flat_pos = (
+            r_idx * max_len + old_total.index_select(0, rows) + j
+        ).to(torch.long)
+        flat_all.scatter_(0, flat_pos, toks)
+        if output_bin_counts is not None:
+            vocab = output_bin_counts.shape[1]
+            ones = torch.ones(
+                rows.numel(),
+                dtype=output_bin_counts.dtype,
+                device=output_bin_counts.device,
             )
+            flat_idx = r_idx * vocab + toks.to(torch.long)
+            output_bin_counts.reshape(-1).index_add_(0, flat_idx, ones)
+
+    if os.path.exists("/tmp/qwen4_dbg_ctx"):
+        print(
+            "[qwen4-post] ns=%s nr=%s old_total=%s sampled=%s"
+            % (
+                ns.detach().cpu().tolist(),
+                nr.detach().cpu().tolist(),
+                old_total.detach().cpu().tolist(),
+                sampled_tokens.detach().cpu().tolist(),
+            ),
+            flush=True,
         )
-    if last_vals != [int(v) for v in last_sampled_flat.detach().cpu().tolist()]:
-        last_sampled_flat.copy_(
-            torch.tensor(
-                last_vals, dtype=last_sampled_flat.dtype, device=last_sampled_flat.device
-            )
-        )
+
+    write_mask = valid & (ns > 0)
+    rows = write_mask.nonzero(as_tuple=False).squeeze(-1)
+    if rows.numel() > 0:
+        r_idx = idx.index_select(0, rows)
+        last_col = (ns.index_select(0, rows) - 1).clamp_min(0)
+        last_tok = sampled_tokens[rows, last_col].to(last_sampled_flat.dtype)
+        last_sampled_flat.scatter_(0, r_idx, last_tok)
+        new_total = (
+            old_total.index_select(0, rows) + ns.index_select(0, rows)
+        ).to(total_len.dtype)
+        total_len.scatter_(0, r_idx, new_total)
+
+    if query_start_loc is not None:
+        qsl = query_start_loc.to(torch.long)
+        if qsl.shape[0] >= num_reqs + 1:
+            qlen = qsl[1 : num_reqs + 1] - qsl[:num_reqs]
+        else:
+            qlen = torch.zeros(num_reqs, dtype=torch.long, device=device)
+    else:
+        qlen = torch.zeros(num_reqs, dtype=torch.long, device=device)
+    delta = qlen - nr
+    upd_mask = valid & (delta != 0)
+    urows = upd_mask.nonzero(as_tuple=False).squeeze(-1)
+    if urows.numel() > 0:
+        u_idx = idx.index_select(0, urows)
+        cur = num_computed_tokens.index_select(0, u_idx).to(torch.long)
+        new = (
+            cur + delta.index_select(0, urows)
+        ).to(num_computed_tokens.dtype)
+        num_computed_tokens.scatter_(0, u_idx, new)
 
 
 def post_update_num_computed_tokens_torch(
@@ -805,6 +1049,13 @@ def apply_sampling_patches() -> list[str]:
         gumbel_wrapped = _wrap_prof("gumbel_sample", gumbel_sample_torch)
         gumbel.gumbel_sample = gumbel_wrapped
         sampler.gumbel_sample = gumbel_wrapped
+        for mod_name in (
+            "vllm.v1.worker.gpu.spec_decode.speculator",
+            "vllm.v1.worker.gpu.spec_decode.autoregressive.speculator",
+        ):
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(mod, "gumbel_sample"):
+                setattr(mod, "gumbel_sample", gumbel_wrapped)
         patched.extend(["gumbel", "sampler"])
     except Exception:
         pass
@@ -850,6 +1101,45 @@ def apply_sampling_patches() -> list[str]:
                 get_num_sampled_and_rejected_torch,
             )
         )
+        rej_wrapped = _wrap_prof("rejection_sample", rejection_sample_torch)
+        _rej.rejection_sample = rej_wrapped
+        try:
+            from vllm.v1.worker.gpu.spec_decode import (
+                rejection_sampler_utils as _rej_utils,
+            )
+
+            _rej_utils.rejection_sample = rej_wrapped
+        except Exception:
+            pass
+        patched.append("rejection_sampler")
     except Exception:
         pass
+    try:
+        # 910A has no working Triton backend for the spec-decode input
+        # preparation kernels.  Reuse the pure-torch/Python helpers that
+        # vLLM-Ascend ships for 310P (they only rely on generic torch ops).
+        from vllm_ascend._310p.worker.v2.spec_utils import (
+            prepare_decode_inputs_cpu,
+            prepare_prefill_inputs_cpu,
+            update_draft_inputs_cpu,
+        )
+        from vllm.v1.worker.gpu.spec_decode.autoregressive import (
+            speculator as _ar_spec,
+        )
+
+        _ar_spec.prepare_prefill_inputs = _wrap_prof(
+            "prepare_prefill_inputs", prepare_prefill_inputs_cpu
+        )
+        _ar_spec.prepare_decode_inputs = _wrap_prof(
+            "prepare_decode_inputs", prepare_decode_inputs_cpu
+        )
+        if hasattr(_ar_spec, "update_draft_inputs"):
+            _ar_spec.update_draft_inputs = _wrap_prof(
+                "update_draft_inputs", update_draft_inputs_cpu
+            )
+        patched.append("spec_decode_helpers")
+        print(f"[qwen4-rt] patched={patched}", flush=True)
+    except Exception:
+        import traceback
+        traceback.print_exc()
     return patched

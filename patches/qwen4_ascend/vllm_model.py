@@ -10,7 +10,9 @@ builds attention metadata; the actual attention is computed by the core.
 
 from __future__ import annotations
 
+import faulthandler
 import os
+import signal
 import time
 from typing import Any, Iterable
 
@@ -31,9 +33,21 @@ from .core import (
     TPContext,
     cfg_get,
 )
+from .ngram_state import get_history, set_history
 from .sampling_fallback import apply_sampling_patches
 
 apply_sampling_patches()
+
+try:  # Allow `kill -USR1 <worker pid>` to dump Python stacks to the log.
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
+except Exception:
+    pass
+
+
+def _mtp_debug(msg: str) -> None:
+    if os.environ.get("QWEN4_MTP_DEBUG", "0") in ("0", "false", "False"):
+        return
+    print(f"[qwen4-mtp] {msg}", flush=True)
 
 
 def _all_reduce(x: torch.Tensor) -> torch.Tensor:
@@ -74,6 +88,50 @@ class Qwen4AscendModelState(AscendModelState):
         context.fill_(self.ngram_eos_token_id)
         if num_reqs == 0 or self.ngram_context_len == 0:
             return context
+        k = self.ngram_context_len
+        eos = self.ngram_eos_token_id
+        # Fast/race-free path: rebuild the n-gram context from the host-side
+        # accepted token history that the sampler updates.  Reading
+        # req_states.all_token_ids from device at this point raced with a
+        # just-issued post_update on 910A and returned a stale context after
+        # multi-token speculative steps.
+        try:
+            qsl_np = input_batch.query_start_loc_np
+            idx_np = input_batch.idx_mapping_np
+            computed_np = input_batch.num_computed_tokens_np
+            hist_rows: list[list[int]] = []
+            need_fallback = False
+            for b in range(num_reqs):
+                req_idx = int(idx_np[b])
+                comp = int(computed_np[b])
+                qs = int(qsl_np[b])
+                qe = int(qsl_np[b + 1])
+                if comp == 0:
+                    if req_idx >= 0 and qe > qs:
+                        prompt = (
+                            input_batch.input_ids[qs:qe]
+                            .detach()
+                            .to("cpu")
+                            .tolist()
+                        )
+                        set_history(req_idx, prompt)
+                    hist_rows.append([eos] * k)
+                    continue
+                hist = get_history(req_idx) if req_idx >= 0 else None
+                if hist is not None and len(hist) >= comp:
+                    seg = hist[max(0, comp - k) : comp]
+                    if len(seg) < k:
+                        seg = [eos] * (k - len(seg)) + seg
+                    hist_rows.append([int(x) for x in seg])
+                else:
+                    need_fallback = True
+                    break
+            if not need_fallback:
+                ctx = torch.tensor(hist_rows, dtype=context.dtype)
+                context[:num_reqs].copy_(ctx.to(context.device))
+                return context
+        except Exception:
+            pass
         try:
             request_indices = input_batch.idx_mapping[:num_reqs].long()
             context_end = req_states.num_computed_tokens.gpu[request_indices].long()
@@ -90,6 +148,21 @@ class Qwen4AscendModelState(AscendModelState):
                     context_tokens.new_full((), self.ngram_eos_token_id),
                 )
             )
+            if os.path.exists("/tmp/qwen4_dbg_ctx"):
+                _end = context_end[:1].detach().cpu().tolist()
+                _tok = context_tokens[:1].detach().cpu().tolist()
+                _ri = request_indices[:1]
+                _tl = int(req_states.total_len.gpu[_ri].item())
+                _hist = (
+                    req_states.all_token_ids.gpu[_ri, : min(_tl + 2, 16)]
+                    .detach()
+                    .cpu()
+                    .tolist()
+                )
+                print(
+                    f"[qwen4-ctx] end={_end} ctx={_tok} total_len={_tl} hist={_hist}",
+                    flush=True,
+                )
         except Exception as exc:  # pragma: no cover - fall back to EOS context
             from vllm.logger import init_logger
 
@@ -113,11 +186,14 @@ class Qwen4AscendModelState(AscendModelState):
         query_start_loc.copy_(
             input_batch.query_start_loc[: num_reqs_padded + 1]
         )
+        ngram_context = self._prepare_ngram_context(input_batch, req_states)
+        if os.path.exists("/tmp/qwen4_no_ngram_ctx"):
+            ngram_context = None
         model_inputs.update(
             qsl_cpu=qsl_cpu,
             computed_cpu=computed_cpu,
             query_start_loc=query_start_loc,
-            ngram_context=self._prepare_ngram_context(input_batch, req_states),
+            ngram_context=ngram_context,
         )
         if prof:
             try:
@@ -197,6 +273,38 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
         self._token_buckets = buckets
         self._bucket_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._bucket_device = device
+        self._graph_decode_enabled = os.environ.get(
+            "QWEN4_910A_GRAPH_DECODE", "0"
+        ) not in ("", "0", "false", "False")
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        self._mtp_enabled = bool(
+            spec_config is not None
+            and getattr(spec_config, "method", None) == "mtp"
+        )
+        if self._mtp_enabled:
+            # The current custom graph runner is specialized for a single
+            # decode token.  MTP verifies multiple tokens per target step, so
+            # keep the target on the eager path until the multi-token graph
+            # runner is available.
+            self._graph_decode_enabled = False
+            try:
+                max_bt = int(
+                    vllm_config.scheduler_config.max_num_batched_tokens
+                )
+            except Exception:
+                max_bt = 16
+            max_bt = max(max_bt, 64)
+            self._mtp_hidden_buffer = torch.empty(
+                max_bt,
+                self.model.hc_count * self.model.hidden_size,
+                dtype=dtype,
+                device=device,
+            )
+        else:
+            self._mtp_hidden_buffer = None
+        self._graph_runner = None
+        self._graph_needs_sync = True
+        self._decode_kv_pad = 0
         # Re-apply in case the model module was imported before the V2
         # sampler patches were installed.
         apply_sampling_patches()
@@ -231,6 +339,7 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
                 attn_type=AttentionType.DECODER,
             )
             qsa.attn = attn
+        self._decode_kv_pad = decode_kv_pad
 
     @staticmethod
     def get_model_state_cls():
@@ -325,7 +434,17 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
 
     def forward(self, *args, **kwargs):
         if args:
+            if not getattr(self, "_graph_args_logged", False):
+                self._graph_args_logged = True
+                print(
+                    f"[qwen4-graph] forward called with positional args "
+                    f"({len(args)}); graph path skipped",
+                    flush=True,
+                )
             return super().forward(*args, **kwargs)
+        graph_out = self._maybe_graph_decode(kwargs)
+        if graph_out is not None:
+            return graph_out
         debug = os.environ.get("QWEN4_910A_DEBUG", "0") not in (
             "",
             "0",
@@ -381,9 +500,33 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
                 computed_cpu,
             )
         t0 = time.perf_counter()
+        if self._mtp_enabled:
+            _mtp_debug(
+                f"target.forward start T={num_tokens}(->{num_bucketed}) "
+                f"qsl={qsl_cpu} computed={computed_cpu} pid={os.getpid()}"
+            )
         out = super().forward(*args, **kwargs)
+        if self._mtp_enabled:
+            _mtp_debug(
+                f"target.forward done T={num_tokens} out={tuple(out.shape)} "
+                f"dt={time.perf_counter()-t0:.2f}s"
+            )
+        if self._graph_decode_enabled:
+            # An eager step (prefill / chunked prefill / single-token prompt)
+            # updated the eager state dictionaries; resync them into the graph
+            # runner before the next graph decode.
+            self._graph_needs_sync = True
         if out.shape[0] != num_tokens:
             out = out[:num_tokens]
+        if self._mtp_hidden_buffer is not None:
+            multi = getattr(self.model, "_last_multi_hidden", None)
+            if multi is not None:
+                rows = min(
+                    int(out.shape[0]),
+                    int(multi.shape[0]),
+                    int(self._mtp_hidden_buffer.shape[0]),
+                )
+                self._mtp_hidden_buffer[:rows].copy_(multi[:rows])
         if debug:
             vllm_logger.info(
                 "Qwen4Ascend forward done: T=%d(->%d) in %.2fs",
@@ -393,8 +536,100 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
             )
         return out
 
+    def reset_state(self):
+        super().reset_state()
+        self._graph_needs_sync = True
+
+    def get_mtp_target_hidden_states(self):
+        return self._mtp_hidden_buffer
+
+    def _maybe_graph_decode(self, kwargs):
+        if not self._graph_decode_enabled:
+            return None
+        input_ids = kwargs.get("input_ids")
+        qsl_cpu = kwargs.get("qsl_cpu")
+        computed_cpu = kwargs.get("computed_cpu")
+        if (
+            input_ids is None
+            or qsl_cpu is None
+            or computed_cpu is None
+        ):
+            if (
+                input_ids is not None
+                and input_ids.numel() == 1
+                and not getattr(self, "_graph_skip_logged", False)
+            ):
+                self._graph_skip_logged = True
+                print(
+                    f"[qwen4-graph] skip: missing inputs "
+                    f"input_ids={None if input_ids is None else tuple(input_ids.shape)} "
+                    f"qsl_cpu={qsl_cpu} computed_cpu={computed_cpu}",
+                    flush=True,
+                )
+            return None
+        if (
+            input_ids.numel() != 1
+            or len(qsl_cpu) != 2
+            or qsl_cpu[0] != 0
+            or qsl_cpu[1] != 1
+            or len(computed_cpu) != 1
+        ):
+            if (
+                input_ids is not None
+                and input_ids.numel() == 1
+                and not getattr(self, "_graph_skip_logged", False)
+            ):
+                self._graph_skip_logged = True
+                print(
+                    f"[qwen4-graph] skip: shape/req mismatch "
+                    f"input_ids={tuple(input_ids.shape)} qsl_cpu={qsl_cpu} "
+                    f"computed_cpu={computed_cpu}",
+                    flush=True,
+                )
+            return None
+        comp = int(computed_cpu[0])
+        if comp <= 0:
+            # First token of a new request / 1-token prompt: run eager so the
+            # normal modules create the request state we later copy.
+            return None
+        if not getattr(self, "_graph_enter_logged", False):
+            self._graph_enter_logged = True
+            print(
+                f"[qwen4-graph] first graph-eligible decode: comp={comp} "
+                f"tok={int(input_ids.reshape(-1)[0].item())}",
+                flush=True,
+            )
+        tok = int(input_ids.reshape(-1)[0].item())
+        pos = comp
+        if self._graph_runner is None:
+            from .graph_decode import GraphDecodeRunner
+
+            pad = int(self._decode_kv_pad or 0)
+            if pad <= 0:
+                pad = 512
+            self._graph_runner = GraphDecodeRunner(
+                self, self._bucket_device, decode_kv_pad=pad
+            )
+            print(
+                f"[qwen4-graph] runner created pad={pad}",
+                flush=True,
+            )
+        elif self._graph_needs_sync:
+            self._graph_runner._needs_state_sync = True
+        self._graph_needs_sync = False
+        return self._graph_runner.replay(
+            tok,
+            pos,
+            comp,
+            ngram_context=kwargs.get("ngram_context"),
+        )
+
     def compute_logits(self, hidden_states, *args, **kwargs):
         prof = os.path.exists("/tmp/qwen4_profile_on")
+        if self._mtp_enabled:
+            _mtp_debug(
+                f"target.compute_logits rows={int(hidden_states.shape[0])}"
+            )
         t0 = time.perf_counter()
         out = super().compute_logits(hidden_states, *args, **kwargs)
         t1 = time.perf_counter()

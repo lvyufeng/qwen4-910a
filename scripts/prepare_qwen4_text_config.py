@@ -16,11 +16,10 @@ import json
 import os
 from pathlib import Path
 
-TEXT_KEYS_DROP = [
-    "mtp",
-    "mtp_num_hidden_layers",
-    "mtp_use_dedicated_embeddings",
-]
+# Keep the MTP fields in the text config: vLLM uses
+# ``mtp_num_hidden_layers`` to size speculative decoding, and the MTP draft
+# model (``Qwen4AscendMTP``) reads the same fields.
+TEXT_KEYS_DROP: list[str] = []
 
 # Symlink all tokenizer / generation support files.  Safetensors and the index
 # are linked separately.

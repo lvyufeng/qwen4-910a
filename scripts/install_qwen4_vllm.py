@@ -23,6 +23,10 @@ ModelRegistry.register_model(
     "Qwen4AscendForCausalLM",
     "vllm_ascend.models.qwen4_910a.vllm_model:Qwen4AscendForCausalLM",
 )
+ModelRegistry.register_model(
+    "Qwen4ExpMTP",
+    "vllm_ascend.models.qwen4_910a.mtp_model:Qwen4AscendMTP",
+)
 {MARK_END}
 """
 
@@ -57,6 +61,9 @@ def install(site_packages: Path | None = None, dry_run: bool = False) -> None:
         "__init__.py",
         "core.py",
         "vllm_model.py",
+        "mtp_model.py",
+        "ngram_state.py",
+        "graph_decode.py",
         "sampling_fallback.py",
     ):
         shutil.copy2(src / name, dst / name)

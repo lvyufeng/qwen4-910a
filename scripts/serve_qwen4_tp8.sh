@@ -16,6 +16,11 @@ SERVED_NAME=${SERVED_NAME:-qwen4-35b-a3b}
 EXPERTS_INT8=${EXPERTS_INT8:-0}
 export QWEN4_910A_EXPERTS_INT8="$EXPERTS_INT8"
 EXTRA_ARGS=()
+NUM_SPEC_TOKENS=${NUM_SPEC_TOKENS:-1}
+SPEC_CONFIG=${SPEC_CONFIG-{\"method\":\"mtp\",\"num_speculative_tokens\":$NUM_SPEC_TOKENS\}}
+if [ -n "${SPEC_CONFIG}" ] && [ "${SPEC_CONFIG}" != "0" ] && [ "${SPEC_CONFIG}" != "none" ]; then
+  EXTRA_ARGS+=(--speculative-config "$SPEC_CONFIG")
+fi
 ADDITIONAL_CONFIG=${ADDITIONAL_CONFIG:-'{"enable_cpu_binding": false}'}
 if [ -n "${ADDITIONAL_CONFIG}" ]; then
   EXTRA_ARGS+=(--additional-config "$ADDITIONAL_CONFIG")
@@ -29,6 +34,12 @@ export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_OMNI_910A_NO_TRITON_FUSION=1
 export VLLM_OMNI_910A_LLM_SDPA=1
+export QWEN4_910A_GRAPH_DECODE=${GRAPH_DECODE:-1}
+if [ "$QWEN4_910A_GRAPH_DECODE" != "0" ]; then
+  # Keep torch_npu's task queue for fast eager prefill / sampler dispatch;
+  # GraphDecodeRunner flushes it before aclmdlRIEndTask for every chunk.
+  export TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE:-2}
+fi
 unset ACL_OP_COMPILER_CACHE_MODE ACL_OP_COMPILER_CACHE_DIR || true
 
 exec /data/h3fast/rt/bin/vllm serve "$MODEL" \

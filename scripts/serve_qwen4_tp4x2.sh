@@ -30,6 +30,12 @@ export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_OMNI_910A_NO_TRITON_FUSION=1
 export VLLM_OMNI_910A_LLM_SDPA=1
+export QWEN4_910A_GRAPH_DECODE=${GRAPH_DECODE:-1}
+if [ "$QWEN4_910A_GRAPH_DECODE" != "0" ]; then
+  # Keep torch_npu's task queue for fast eager prefill / sampler dispatch;
+  # GraphDecodeRunner flushes it before aclmdlRIEndTask for every chunk.
+  export TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE:-2}
+fi
 unset ACL_OP_COMPILER_CACHE_MODE ACL_OP_COMPILER_CACHE_DIR || true
 
 launch_one() {

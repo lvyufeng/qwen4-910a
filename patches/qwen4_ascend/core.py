@@ -483,6 +483,13 @@ class Qwen4GDN(nn.Module):
             nn.init.uniform_(self.A_log, -1.0, 0.0)
             nn.init.uniform_(self.dt_bias, -1.0, 1.0)
         self._states: dict[int, list[Any]] = {}
+        # Snapshot of the recurrent state at token boundaries of the most
+        # recent multi-token chunk.  Speculative decoding verifies several
+        # draft tokens per forward; if some are rejected the next forward
+        # starts at an earlier absolute position, and we restore the state at
+        # that position instead of recomputing the whole prefix.
+        self._state_pos: dict[int, int] = {}
+        self._snapshots: dict[int, dict[int, tuple[torch.Tensor, torch.Tensor]]] = {}
         self._fused_in: torch.Tensor | None = None
         self._fused_in_ver: tuple[int, ...] | None = None
         self._a_neg_cache: tuple[int, torch.Tensor] | None = None
@@ -543,6 +550,8 @@ class Qwen4GDN(nn.Module):
 
     def reset_state(self) -> None:
         self._states.clear()
+        self._state_pos.clear()
+        self._snapshots.clear()
 
     def forward(
         self,
@@ -596,8 +605,17 @@ class Qwen4GDN(nn.Module):
                 )
                 state = [conv_state, ssm]
                 self._states[req] = state
+                self._state_pos[req] = 0
+                self._snapshots[req] = {}
                 if pa:
                     _prof_add("gdn_state", time.perf_counter() - t_conv)
+            else:
+                cur_end = self._state_pos.get(req, comp)
+                if comp < cur_end:
+                    snap = self._snapshots.get(req, {}).get(comp)
+                    if snap is not None:
+                        state = [snap[0].clone(), snap[1].clone()]
+                        self._states[req] = state
             conv_state, ssm = state
 
             # causal depthwise conv over the chunk (with rolling state)
@@ -649,7 +667,16 @@ class Qwen4GDN(nn.Module):
                 dtype=torch.float32,
                 device=x.device,
             )
+            snapshots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            conv_keep = self.conv_kernel - 1
             for t in range(q_len):
+                if conv_keep > 0:
+                    conv_snap = xin[t : t + conv_keep].clone()
+                else:
+                    conv_snap = torch.empty(
+                        0, self.qkv_local, dtype=x.dtype, device=x.device
+                    )
+                snapshots[comp + t] = (conv_snap, ssm.clone())
                 decay = torch.exp(g[t]).view(self.local_v_heads, 1, 1)
                 ssm.mul_(decay)
                 kt = k[t]  # [HV, K]
@@ -659,6 +686,8 @@ class Qwen4GDN(nn.Module):
                 ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
                 qt = q[t]  # [HV, K]
                 o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
+            self._snapshots[req] = snapshots
+            self._state_pos[req] = comp + q_len
             if pa:
                 _prof_add("gdn_recur", time.perf_counter() - t_rec)
 
@@ -870,9 +899,12 @@ class Qwen4Attention(nn.Module):
             # compile penalty on every decode step.  Unused K/V slots are
             # masked out below.
             decode_kv_pad = getattr(self, "decode_kv_pad", 0)
-            if q_len == 1 and decode_kv_pad > 0:
+            if (q_len == 1 or comp > 0) and decode_kv_pad > 0:
                 # Decode always uses one fixed K/V window so generation never
-                # hits a new ACLNN kernel shape at 16/32/64/... tokens.
+                # hits a new ACLNN kernel shape at 16/32/64/... tokens.  The
+                # same fixed window is used for multi-token speculative
+                # verification batches (comp > 0): otherwise every power of
+                # two past 16 would trigger a fresh ~12s kernel compilation.
                 need_pad = decode_kv_pad
                 while need_pad < need:
                     need_pad *= 2
@@ -1559,10 +1591,14 @@ class Qwen4PLE(nn.Module):
             self.hc_hidden_size, self.conv_kernel, dtype, device, init=init, std=0.02
         )
         self._conv_states: dict[int, torch.Tensor] = {}
+        self._state_pos: dict[int, int] = {}
+        self._snapshots: dict[int, dict[int, torch.Tensor]] = {}
         self._ngram_ctx: dict[int, list[int]] = {}
 
     def reset_state(self) -> None:
         self._conv_states.clear()
+        self._state_pos.clear()
+        self._snapshots.clear()
         self._ngram_ctx.clear()
 
     def _apply_norm(self, norm: GroupedGemmaRMSNorm, x: torch.Tensor) -> torch.Tensor:
@@ -1590,19 +1626,21 @@ class Qwen4PLE(nn.Module):
             comp = int(computed_cpu[req])
             if comp == 0:
                 ctx = [self.eos_token_id] * self.ngram_ctx_len
+            elif ngram_context is not None and req < ngram_context.shape[0]:
+                # vLLM's model state rebuilds this from the committed
+                # (accepted) token history every step, so it stays correct
+                # after speculative draft tokens are rejected.
+                ctx = ngram_context[req].detach().to("cpu").tolist()
+                ctx = [int(x) for x in ctx]
+                if len(ctx) < self.ngram_ctx_len:
+                    ctx = [self.eos_token_id] * (
+                        self.ngram_ctx_len - len(ctx)
+                    ) + ctx
+                ctx = ctx[-self.ngram_ctx_len :]
             else:
                 ctx = self._ngram_ctx.get(req)
                 if ctx is None:
-                    if ngram_context is not None and req < ngram_context.shape[0]:
-                        ctx = ngram_context[req].detach().to("cpu").tolist()
-                        ctx = [int(x) for x in ctx]
-                        if len(ctx) < self.ngram_ctx_len:
-                            ctx = [self.eos_token_id] * (
-                                self.ngram_ctx_len - len(ctx)
-                            ) + ctx
-                        ctx = ctx[-self.ngram_ctx_len :]
-                    else:
-                        ctx = [self.eos_token_id] * self.ngram_ctx_len
+                    ctx = [self.eos_token_id] * self.ngram_ctx_len
             tokens = ids_cpu[start:end].tolist()
             ngram_ids = self.ple_embedding.ngram_ids_for_request(
                 torch.tensor(tokens, dtype=torch.long), ctx
@@ -1655,8 +1693,15 @@ class Qwen4PLE(nn.Module):
                     self.conv_state_len, self.hc_hidden_size,
                     dtype=hidden_states.dtype, device=hidden_states.device,
                 )
+                self._state_pos[req] = 0
+                self._snapshots[req] = {}
             else:
+                cur_end = self._state_pos.get(req, comp)
                 state = self._conv_states[req]
+                if comp < cur_end:
+                    snap = self._snapshots.get(req, {}).get(comp)
+                    if snap is not None:
+                        state = snap
             xin = torch.cat([state, norm_flat[start:end]], dim=0)
             y = torch.zeros(
                 q_len, self.hc_hidden_size,
@@ -1667,7 +1712,14 @@ class Qwen4PLE(nn.Module):
                 y = y + xin[off : off + q_len] * w_conv[:, j]
             conv_out[start:end] = F.silu(y.float()).to(hidden_states.dtype)
             if self.conv_state_len > 0:
+                self._snapshots[req] = {
+                    comp + t: xin[t : t + self.conv_state_len].clone()
+                    for t in range(q_len)
+                }
                 self._conv_states[req] = xin[-self.conv_state_len :].clone()
+            else:
+                self._snapshots[req] = {}
+            self._state_pos[req] = comp + q_len
         return gated_value.reshape(t_total, self.hc_hidden_size) + conv_out
 
 
@@ -1917,11 +1969,14 @@ class Qwen4TextModel(nn.Module):
             t0 = time.perf_counter()
         mixer = self.hyper_connection_mixer
         if block_output is not None and injection is not None:
-            _, sample_hidden_states, _ = mixer.combine_and_mix(
+            multi_hidden, sample_hidden_states, _ = mixer.combine_and_mix(
                 hidden_states, block_output, injection
             )
         else:
-            _, sample_hidden_states, _ = mixer.mix(hidden_states)
+            multi_hidden, sample_hidden_states, _ = mixer.mix(hidden_states)
+        # Exposed for the MTP drafter: it consumes the pre-final-mixer
+        # multi-stream hidden state rather than the collapsed sample stream.
+        self._last_multi_hidden = multi_hidden
         if pa:
             _prof_add("final_hc", time.perf_counter() - t0)
             total = time.perf_counter() - t_total_start
