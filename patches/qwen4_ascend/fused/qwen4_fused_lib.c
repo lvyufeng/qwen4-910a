@@ -38,6 +38,25 @@ typedef struct {
 static gdn_recurrent_args_t g_gdn_args[FUSED_SLOT_MAX];
 static rtArgsEx_t g_gdn_rt_args[FUSED_SLOT_MAX];
 
+typedef struct {
+    void *qkv;
+    void *a;
+    void *b;
+    void *conv_w_t;
+    void *dt_bias;
+    void *a_neg;
+    void *conv_state;
+    void *snap_conv;
+    void *q_out;
+    void *k_out;
+    void *v_out;
+    void *decay;
+    void *beta;
+    void *params;
+} gdn_front_args_t;
+static gdn_front_args_t g_gdn_front_args[FUSED_SLOT_MAX];
+static rtArgsEx_t g_gdn_front_rt_args[FUSED_SLOT_MAX];
+
 int qwen4_fused_init(int force) {
     if (g_inited) return 0;
     aclError rc = aclInit(NULL);
@@ -123,6 +142,39 @@ int qwen4_gdn_recurrent_launch(
     memset(ai, 0, sizeof(*ai));
     ai->args = (void *)a;
     ai->argsSize = (uint32_t)sizeof(*a);
+    ai->isNoNeedH2DCopy = 0;
+    return (int)rtKernelLaunchWithFlagV2(
+        (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);
+}
+
+int qwen4_gdn_front_launch(
+    void *hdl, const char *kernel_name, uint32_t num_blocks, int slot,
+    void *qkv, void *a, void *b, void *conv_w_t, void *dt_bias, void *a_neg,
+    void *conv_state, void *snap_conv, void *q_out, void *k_out, void *v_out,
+    void *decay, void *beta, void *params, void *stream) {
+    (void)kernel_name;
+    if (!hdl || slot < 0 || slot >= FUSED_SLOT_MAX) return -1;
+    const char *stub = find_stub(hdl);
+    if (!stub) return -1;
+    gdn_front_args_t *a_args = &g_gdn_front_args[slot];
+    a_args->qkv = qkv;
+    a_args->a = a;
+    a_args->b = b;
+    a_args->conv_w_t = conv_w_t;
+    a_args->dt_bias = dt_bias;
+    a_args->a_neg = a_neg;
+    a_args->conv_state = conv_state;
+    a_args->snap_conv = snap_conv;
+    a_args->q_out = q_out;
+    a_args->k_out = k_out;
+    a_args->v_out = v_out;
+    a_args->decay = decay;
+    a_args->beta = beta;
+    a_args->params = params;
+    rtArgsEx_t *ai = &g_gdn_front_rt_args[slot];
+    memset(ai, 0, sizeof(*ai));
+    ai->args = (void *)a_args;
+    ai->argsSize = (uint32_t)sizeof(*a_args);
     ai->isNoNeedH2DCopy = 0;
     return (int)rtKernelLaunchWithFlagV2(
         (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);

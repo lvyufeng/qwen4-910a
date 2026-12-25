@@ -26,6 +26,7 @@ FUSED_KERNEL_DIR = os.environ.get(
     "QWEN4_FUSED_KERNELS", str(FUSED_DIR / "kernels")
 )
 GDN_REC_KERNEL = "qwen4_gdn_recurrent"
+GDN_FRONT_KERNEL = "qwen4_gdn_front"
 FUSED_SLOT_MAX = 127
 
 
@@ -72,6 +73,13 @@ class FusedGdn:
             ctypes.c_int,
         ] + [ctypes.c_void_p] * 9 + [ctypes.c_void_p]
         self._lib.qwen4_gdn_recurrent_launch.restype = ctypes.c_int
+        self._lib.qwen4_gdn_front_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ] + [ctypes.c_void_p] * 14 + [ctypes.c_void_p]
+        self._lib.qwen4_gdn_front_launch.restype = ctypes.c_int
         rc = self._lib.qwen4_fused_init(0)
         if rc != 0:
             raise FusedGdnUnavailable(f"qwen4_fused_init failed: {rc}")
@@ -84,7 +92,20 @@ class FusedGdn:
             raise FusedGdnUnavailable(f"qwen4_fused_register failed for {obj}")
         self._hdl = hdl
         self._name = name
+        front_obj = os.path.join(FUSED_KERNEL_DIR, GDN_FRONT_KERNEL + ".o")
+        self._front_hdl = None
+        self._front_name = GDN_FRONT_KERNEL.encode()
+        if os.path.exists(front_obj):
+            fhdl = self._lib.qwen4_fused_register(
+                front_obj.encode(), self._front_name
+            )
+            if fhdl:
+                self._front_hdl = fhdl
         self._next_slot = 1
+
+    @property
+    def has_front(self) -> bool:
+        return self._front_hdl is not None
 
     def alloc_slots(self, count: int) -> list[int]:
         start = self._next_slot
@@ -127,6 +148,55 @@ class FusedGdn:
         if rc != 0:
             raise RuntimeError(
                 f"qwen4_gdn_recurrent_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+    def launch_gdn_front(
+        self,
+        slot: int,
+        blocks: int,
+        qkv_ptr: int,
+        a_ptr: int,
+        b_ptr: int,
+        conv_w_t_ptr: int,
+        dt_bias_ptr: int,
+        a_neg_ptr: int,
+        conv_state_ptr: int,
+        snap_conv_ptr: int,
+        q_out_ptr: int,
+        k_out_ptr: int,
+        v_out_ptr: int,
+        decay_ptr: int,
+        beta_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._front_hdl is None:
+            raise RuntimeError("qwen4_gdn_front kernel is not loaded")
+        rc = self._lib.qwen4_gdn_front_launch(
+            ctypes.c_void_p(self._front_hdl),
+            self._front_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(qkv_ptr),
+            ctypes.c_void_p(a_ptr),
+            ctypes.c_void_p(b_ptr),
+            ctypes.c_void_p(conv_w_t_ptr),
+            ctypes.c_void_p(dt_bias_ptr),
+            ctypes.c_void_p(a_neg_ptr),
+            ctypes.c_void_p(conv_state_ptr),
+            ctypes.c_void_p(snap_conv_ptr),
+            ctypes.c_void_p(q_out_ptr),
+            ctypes.c_void_p(k_out_ptr),
+            ctypes.c_void_p(v_out_ptr),
+            ctypes.c_void_p(decay_ptr),
+            ctypes.c_void_p(beta_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_gdn_front_launch(slot={slot}, blocks={blocks}) "
                 f"failed: {rc}"
             )
 

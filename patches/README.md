@@ -15,8 +15,8 @@
 | `qwen4_ascend/graph_decode_spec.py` | MTP target 固定 `T=k+1` 验证图（GDN/PLE 回滚快照）与 draft 固定 T 图（k=2 时 T=3/T=1 共享 KV） |
 | `qwen4_ascend/fa910a.py` | TBE/TIK QSA flash attention 内核加载、masked/unmasked launch、静态 slot 管理、task-queue 冲刷 |
 | `qwen4_ascend/fa910a/` | C launcher（`qwen4_fa_lib.c`，`rtKernelLaunchWithFlagV2` + `rtArgsEx_t`）、`Makefile`、`build_kernel.py`、预编译 H=2/H=4 masked 内核（`.o/.json`）与 `libqwen4_fa.so` |
-| `qwen4_ascend/fused_gdn.py` | AscendC 融合 GDN 递推 kernel 加载、launch slot 管理与 task-queue 冲刷 |
-| `qwen4_ascend/fused/` | AscendC 源码（`gdn_recurrent_kernel.cpp`，dav-c100）、C launcher（`qwen4_fused_lib.c`）、`Makefile`、预编译 `qwen4_gdn_recurrent.o` 与 `libqwen4_fused.so` |
+| `qwen4_ascend/fused_gdn.py` | AscendC 融合 GDN 前端/递推 kernel 加载、launch slot 管理与 task-queue 冲刷 |
+| `qwen4_ascend/fused/` | AscendC 源码（`gdn_front_kernel.cpp`、`gdn_recurrent_kernel.cpp`，dav-c100）、C launcher（`qwen4_fused_lib.c`）、`Makefile`、预编译 `qwen4_gdn_front.o`/`qwen4_gdn_recurrent.o` 与 `libqwen4_fused.so` |
 | `qwen4_ascend/ngram_state.py` | 投机解码 host 侧 accepted-token 历史与 PLE ngram context |
 | `qwen4_ascend/sampling_fallback.py` | V2 sampler 的 PyTorch fallback：`gumbel_sample`（greedy device fast path + 确定性 CPU Gumbel 非 greedy）、`apply_temperature`、`post_update`、`gather_block_tables`、`compute_slot_mappings`、`prepare_pos_seq_lens` 等，及 `[qwen4-rt]` profiling 包装 |
 | `qwen4_ascend/__init__.py` | 包入口 |
@@ -52,22 +52,32 @@ python scripts/install_qwen4_vllm.py
   （H=4 同理；`FA910A_REF_PKG` 指向 h3-910a 部署中的 `flash_attention` TBE 包。）
 - 环境变量 `QWEN4_FA910A=0` 可关闭 FA，回退纯 torch QSA attention。
 
-## AscendC 融合 GDN 递推
+## AscendC 融合 GDN（前端 + 递推）
 
-- `fused/gdn_recurrent_kernel.cpp` 用 AscendC C++ 为 Ascend 910A
-  （`dav-c100`）编写，融合每个 GDN 层的逐 token 递推、状态更新、逐 token
-  rollback 快照和输出计算（原 53 个 torch op/层）。
+- `fused/gdn_front_kernel.cpp` 用 AscendC C++ 为 Ascend 910A
+  （`dav-c100`）编写，融合每个 GDN 层的 conv1d+SiLU、conv 快照/状态更新、
+  Q/K L2 norm + qk scale + value-head repeat、decay/beta 计算；每个
+  Q/K/V head 一个 128 通道 block（TP8 共 8 blocks，TP4 共 16 blocks）。
+- `fused/gdn_recurrent_kernel.cpp` 同样用 AscendC C++ 编写，融合逐 token
+  递推、状态更新、rollback 快照和输出计算（原 53 个 torch op/层）。
+- 两个 kernel 通过每层静态 q/k/v/decay/beta buffer 串联，同一 capture
+  stream 上连续两次 raw launch；30 个 GDN 层全部启用后 target 图 op 数
+  **7492→4912**，仅 FA 的 target 执行约 32.0 ms → 约 27.0 ms（仅递推
+  30.3 ms，前端+递推 26.8–27.4 ms；chunk profile 中 GDN+GDN chunk
+  1.40–1.42 ms → 1.04–1.05 ms）。
 - launcher 同样使用 `rtKernelLaunchWithFlagV2` + `rtArgsEx_t` 静态 slot，
   由 `fused_gdn.py` 加载；target 图在 `_gdn_forward_graph` 内对 FP16、
   `K=128`、`V%16==0` 的层默认开启。
 - 重新构建（在 910A + CANN 9.2 环境）：
   ```bash
   cd patches/qwen4_ascend/fused
-  make       # 编译 libqwen4_fused.so（gcc）和 kernels/qwen4_gdn_recurrent.o（ccec）
+  make       # 编译 libqwen4_fused.so（gcc）、kernels/qwen4_gdn_front.o 与 qwen4_gdn_recurrent.o（ccec）
   ```
-  数值自检：`python scripts/test_fused_gdn_recurrent.py`（需要 NPU）。
+  数值自检：`python scripts/test_fused_gdn_front.py` 与
+  `python scripts/test_fused_gdn_recurrent.py`（需要 NPU）。
 - 环境变量 `QWEN4_FUSED_GDN=0` 可回退纯 torch 递推；
-  `QWEN4_FUSED_GDN_BLOCKS` 可覆盖 launch block 数上限。
+  `QWEN4_FUSED_GDN_FRONT=0` 仅关闭前端 kernel（保留递推融合）；
+  `QWEN4_FUSED_GDN_BLOCKS` 可覆盖递推 launch block 数上限。
 
 ## W8A8 说明
 
@@ -96,6 +106,7 @@ python scripts/install_qwen4_vllm.py
 - MTP 默认随 `serve_qwen4_tp8.sh` 开启（`NUM_SPEC_TOKENS=1`）；`SPEC_CONFIG=0` 可关闭，
   `QWEN4_SPEC_GRAPH=0` / `QWEN4_DRAFT_GRAPH=0` 可分别回退 target/draft 图。
 - TBE FA 默认在 target QSA 图内开启（若 `fa910a/` 资产齐全）；`QWEN4_FA910A=0` 回退。
-- AscendC 融合 GDN 递推默认在 target GDN 图内开启；`QWEN4_FUSED_GDN=0` 回退。
+- AscendC 融合 GDN（前端+递推）默认在 target GDN 图内开启；
+  `QWEN4_FUSED_GDN=0` 回退，`QWEN4_FUSED_GDN_FRONT=0` 仅关闭前端。
   性能、正确性边界（含 greedy 分支非确定性）与 100 tok/s 目标差距见
   `docs/implementation.md` 3.6–3.8 节。

@@ -424,7 +424,7 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
   `libqwen4_fa.so`，重建需要 h3-910a 的 `flash_attention` TBE 包（见
   `fa910a/Makefile` 与 `fa910a/build_kernel.py`）。
 
-### 3.8 AscendC 融合 GDN 递推 kernel（2026-12-25）
+### 3.8 AscendC 融合 GDN kernel（前端 + 递推，2026-12-25）
 
 - **动机与拆分**：对 GDN 层做独立图内 microbench（每层 0.661 ms，扣除
   0.067 ms 空 RI 同步后约 0.594 ms），其中 GDN attention 占 0.319 ms。
@@ -432,33 +432,49 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
   `recurrence_T2` 0.099、`rmsnorm_gated` 0.009、`out_proj` 0.011、
   all-reduce 0.028 ms；**逐 token 递推（53 个 op/层）是最大的单块**，且包含
   2 次 `bmm`、状态更新和回滚快照拷贝，适合先融合成自定义 AscendC kernel。
-- **内核实现**：`patches/qwen4_ascend/fused/gdn_recurrent_kernel.cpp` 用
-  AscendC C++ 编写，用 `ccec --cce-aicore-arch=dav-c100 --cce-aicore-only`
-  直接编译为 `.o`（CANN 9.2 的 `tikcpp/tikcfw` / `asc` 头文件支持 dav-c100）。
-  每个 block 负责一个 head 的一段连续 V 行（TP8：HV=4，32 blocks × 16 行；
-  TP4：HV=8，32 blocks × 32 行），在 UB 内完成：
-  `snapshot → decay → proj = ssm·k → vhat = (v-proj)·beta →
-  ssm += vhat⊗k → o = ssm·q`，并以 `[T,HV,V,K]` 连续快照布局写回
-  每 token 的 rollback 快照。V 行之间相互独立，这是可并行化的关键。
+- **两个 AscendC kernel**（均用 `ccec --cce-aicore-arch=dav-c100
+  --cce-aicore-only` 编译，CANN 9.2 的 `tikcpp/tikcfw` / `asc` 头文件支持
+  dav-c100）：
+  1. **递推 kernel**（`fused/gdn_recurrent_kernel.cpp`）：每个 block 负责
+     一个 head 的一段连续 V 行（TP8：HV=4，32 blocks × 16 行；TP4：HV=8，
+     32 blocks × 32 行），在 UB 内完成
+     `snapshot → decay → proj = ssm·k → vhat = (v-proj)·beta →
+     ssm += vhat⊗k → o = ssm·q`，并以 `[T,HV,V,K]` 连续快照布局写回每
+     token 的 rollback 快照。V 行之间相互独立，这是可并行化的关键。
+  2. **前端 kernel**（`fused/gdn_front_kernel.cpp`）：覆盖 conv 历史
+     快照/状态更新、depthwise conv1d + SiLU、Q/K L2 norm + qk scale +
+     value-head repeat、`decay = exp(a_neg·softplus(a+dt_bias))` 和
+     `beta = sigmoid(b)`。block 按 head 划分：TP8 为 2 个 Q head + 2 个
+     K head + 4 个 V head（8 blocks），TP4 为 16 blocks；每个 block 处理
+     投影输出中 128 个连续通道。`qkv` 直接从融合 `in_proj` 输出的 strided
+     视图读取（带 `qkv_stride`），`a/b` 是 128-bit 级别的小切片，复制为
+     连续张量后传入；输出直接写入 `q/k/v/decay/beta` 静态 buffer 供递推
+     kernel 使用。V head 0 block 顺带计算所有 `(t, head)` 的 decay/beta。
 - **launcher 与图内集成**：`fused/qwen4_fused_lib.c` 沿用 FA 的
   `rtKernelLaunchWithFlagV2` + `rtArgsEx_t` 静态 slot 方案（model RI replay
-  必需），编译为 `libqwen4_fused.so`；`fused_gdn.py` 负责加载内核、
+  必需），编译为 `libqwen4_fused.so`；`fused_gdn.py` 负责加载两个内核、
   `flush_task_queue` 和 launch slot 管理。`SpecTargetGraphRunner` 在
   `_gdn_forward_graph` 中默认对全部 30 个 GDN 层启用：
+  - 前端和递推各一次 raw launch（同一 capture stream 上顺序执行，中间无
+    torch op），每层前端 launch 前执行一次 `flush_task_queue`；
   - `gdn_snap_ssm[i]` 改为一次分配 `[T,HV,V,K]` 连续张量再取 `[t]` view，
-    其余回滚代码不变；
-  - 每层新增静态 `gdn_o[i]` 输出 buffer 与 `[T,HV,V,K]` 参数张量；
-  - 在 raw kernel 前执行一次 `flush_task_queue`，使 torch 计算的
-    `q/k/v/decay/beta` 节点在图中排在 kernel 之前；
-  - `v` 在原图中是 split 得到的非连续 view，这里显式 `.contiguous()`
-    后传入（2 KB 级别拷贝）；`q/k` 已连续。
-  - 捕获 op 数从 7492 降到 6022（每 GDN 层减少 49 个 op），all-reduce
-    次数保持 81 次不变。
-- **数值验证**：`scripts/test_fused_gdn_recurrent.py` 对比 torch 参考
-  （T=2，TP8 `HV=4,V=K=128` 与 TP4 `HV=8`，blocks=4/8/16/32）：
-  `state` / 快照 / 输出最大误差 **2.98e-8 / 2.98e-8 / 4.47e-8**；在
-  `aclmdlRI` capture + replay 下误差同为 4.47e-8。真机 8 rank 模型验证
-  首次请求输出连贯（"The capital of France is Paris..."），30 层均成功启用。
+    `gdn_snap_conv[i]` 同样改为 `[T,conv_k-1,qkv_local]` 连续 view，其余
+    回滚代码不变；
+  - 每层新增静态 `gdn_o[i]`、`q/k/v/decay/beta` 输出 buffer 与前端/递推
+    参数张量；
+  - 捕获 op 数从 **7492 → 6022（仅递推）→ 4912（前端+递推）**，即每 GDN
+    层减少约 86 个 torch op；all-reduce 次数保持 81 次不变。
+- **数值验证**：
+  - `scripts/test_fused_gdn_recurrent.py`（T=2，TP8 `HV=4,V=K=128` 与
+    TP4 `HV=8`，blocks=4/8/16/32）：`state` / 快照 / 输出最大误差
+    **2.98e-8 / 2.98e-8 / 4.47e-8**；`aclmdlRI` capture+replay 下误差同为
+    4.47e-8。
+  - `scripts/test_fused_gdn_front.py`（TP8/TP4、T=2 与 T=4）：`q` 3.7e-9、
+    `k` ≤3.0e-8、`v` 0、`decay` 6.0e-8、`beta` ≤6.0e-8、conv 快照/状态
+    0；`aclmdlRI` capture+replay 下误差同上。
+  - 真机 8 rank 模型 30 层全部启用（`front_layers=30`），首次请求与 32
+    token 生成输出连贯；MTP 32 token 生成过程中多步回滚（snapshot 恢复）
+    正常、无 AICore 异常。
 - **踩坑记录**：
   - dav-c100 向量指令（`VADD`/`VCADD` 等）的 UB 地址要求 32B 对齐；
     `red_ub[1]`（4B 偏移）会触发 `Illegal instruction ... unaligned UUB
@@ -471,20 +487,38 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
   - `WholeReduceSum` 在 c100 上按 64 个 fp32 元素一次，K=128 需拆成
     两个 64 元素和再相加；`red_ub[8]` 越界会覆盖后续 `b_k` buffer，导致
     状态更新看似"无操作"，这是调试中出现的真实问题。
+  - dav-c100 上 fp32→fp16 的 `Cast` 不能用 `RoundMode::CAST_RINT`（会
+    产出错乱的 fp16 位模式），必须用 `RoundMode::CAST_NONE`；后者与 torch
+    参考逐 bit 对齐。
+  - `Mins` 在 c100 上行为异常（会把向量结果变成与输入无关的固定值），
+    前端 softplus 改为 `Ln(1+Exp(x))`（无 clamp，依赖 gate 输入在
+    合理范围；`x>88` 时可能溢出，后续可加标量/向量安全 clamp）。
+  - 前端 `a/b` 张量一次 `DataCopy` 需 32B 对齐，实际按 `lanes_pad`
+    （≥16 个 half）读取，超出逻辑长度的部分落在 NPU allocator 的 512B
+    对齐块内；输出 decay/beta 仅写回有效 `T*HV` 个 float（要求
+    `T*HV % 8 == 0` 以保证 32B 对齐）。
 - **实测性能（TP8，FP16，greedy，单请求）**：
   - target 图执行（`/tmp/qwen4_profile_on` 采集）由 masked TBE FA 后的
-    **约 32.0 ms** 降至 **30.30 ms**（-1.7 ms/step，约 -5.3%）；
-  - 32 token 端到端（`usage.completion_tokens` 口径）：非流式
-    **24.4–25.9 tok/s**（5 次 25.57/25.33/25.94/23.29/24.37，平均约 24.9），
-    相比集成前约 22.9 tok/s（21.9–24.1）提升约 8%；流式暖 TTFT
-    0.36–0.42 s，decode 段 **33.9–34.5 tok/s**（集成前约 32.8 tok/s）。
-    端到端仍有 MTP acceptance/分支翻转带来的波动，target 图 device 时间下降
-    是更直接的指标。
+    **约 32.0 ms** 降至 **30.30 ms**（仅递推），再降至 **26.8–27.4 ms**
+    （前端+递推；6 个稳定样本 27.02/27.35/26.70/27.06/27.06/27.24/27.77 ms，
+    个别 31.6 ms），相对仅 FA 共省约 **5 ms/step（~15%）**。
+  - `QWEN4_GRAPH_PROFILE_CHUNKS=1` 的单步 chunk profile（典型 26.5–27.6 ms）：
+    - GDN+GDN chunk **1.04–1.05 ms**（融合前 1.40–1.42 ms）；
+    - GDN+QSA chunk **1.50–1.54 ms**（融合前 1.67–1.75 ms），首个 QSA
+      chunk（layer 2–3，含 mask 构建）**1.85–1.93 ms**（融合前 2.01–2.06 ms）；
+    - `final_mixer` 0.16–0.17 ms。
+  - 32 token 端到端（`usage.completion_tokens` 口径，同时启用两个 kernel）：
+    非流式 **24.0–25.4 tok/s**（5 次 25.05/25.39/25.34/24.01/24.63，平均
+    约 24.9）；流式暖 TTFT **0.41–0.44 s**，decode 段 **32.6–36.7 tok/s**
+    （3 次 32.58/36.66/34.09，平均约 34.4）。端到端受 MTP acceptance/分支
+    翻转波动影响较大，与仅递推版本（24.4–25.9 / 33.9–34.5）在噪声范围内；
+    target 图 device 时间的下降是更直接、可重复的指标。
 - **开关与限制**：`QWEN4_FUSED_GDN=0` 回退纯 torch 递推；默认在 FP16、
   `K==128`、`V%16==0`、`T<=8` 且 `T*HV<=64` 时对符合条件的 GDN 层开启，
-  其他形状（如 tiny 模型）自动回退。`QWEN4_FUSED_GDN_BLOCKS` 可覆盖
-  block 数上限（默认 32）。当前只融合了逐 token 递推；`conv+silu`、
-  L2 norm/门控准备、`rmsnorm_gated` 以及 HC/MoE 仍待后续 kernel 覆盖。
+  其他形状（如 tiny 模型）自动回退。`QWEN4_FUSED_GDN_FRONT=0` 可只关闭
+  前端 kernel（保留递推融合）；`QWEN4_FUSED_GDN_BLOCKS` 可覆盖递推
+  block 数上限（默认 32）。当前 `rmsnorm_gated`/`out_proj`、HC mixer、
+  MoE 和 QSA mask 构建仍走 torch；前端 softplus 未加安全 clamp。
   重建方式：在 910A 机器上执行
   `cd patches/qwen4_ascend/fused && make`（同时编译 `.so` 和 `.o`）。
 

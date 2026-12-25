@@ -241,6 +241,7 @@ class SpecTargetGraphRunner(_GraphBase):
         self.gdn_ssm: dict[int, torch.Tensor] = {}
         self.gdn_o: dict[int, torch.Tensor] = {}
         self._gdn_snap_base: dict[int, torch.Tensor] = {}
+        self._gdn_conv_snap_base: dict[int, torch.Tensor] = {}
         self.gdn_snap_conv: dict[int, list[torch.Tensor]] = {}
         self.gdn_snap_ssm: dict[int, list[torch.Tensor]] = {}
         self.ple_conv: dict[int, torch.Tensor] = {}
@@ -273,8 +274,16 @@ class SpecTargetGraphRunner(_GraphBase):
                     dtype=torch.float32,
                     device=self.device,
                 )
+                conv_snap_base = torch.empty(
+                    T,
+                    gdn.conv_kernel - 1,
+                    gdn.qkv_local,
+                    dtype=self.dtype,
+                    device=self.device,
+                )
+                self._gdn_conv_snap_base[i] = conv_snap_base
                 self.gdn_snap_conv[i] = [
-                    torch.empty_like(self.gdn_conv[i]) for _ in range(T)
+                    conv_snap_base[t] for t in range(T)
                 ]
                 # One contiguous [T, HV, V, K] allocation so the fused
                 # recurrence kernel can write per-token snapshots with a
@@ -412,6 +421,12 @@ class SpecTargetGraphRunner(_GraphBase):
                 max_blocks = env_blocks
         except ValueError:
             pass
+        use_front = os.environ.get("QWEN4_FUSED_GDN_FRONT", "1") not in (
+            "",
+            "0",
+            "false",
+            "False",
+        )
         for i, layer in enumerate(self.text.layers):
             gdn = layer.linear_attn
             if gdn is None:
@@ -430,7 +445,7 @@ class SpecTargetGraphRunner(_GraphBase):
                 slots = fg.alloc_slots(1)
             except Exception:
                 continue
-            self._fused_gdn_layers[i] = {
+            layer_state: dict[str, Any] = {
                 "slots": slots,
                 "blocks": blocks,
                 "rows": rows,
@@ -438,13 +453,118 @@ class SpecTargetGraphRunner(_GraphBase):
                     [T, HV, V, K], dtype=torch.int32, device=self.device
                 ),
             }
+            # Optional fused GDN front-end (conv+SiLU+L2norm+gates).
+            if (
+                (use_front and fg.has_front)
+                and K == 128
+                and V == 128
+                and gdn.conv_kernel <= 8
+                and (T * HV) % 8 == 0
+                and T * HV <= 64
+            ):
+                n_k = int(gdn.local_k_heads)
+                n_v = int(gdn.local_v_heads)
+                CK = int(gdn.conv_kernel)
+                C = int(gdn.qkv_local)
+                lanes = T * n_v
+                lanes_pad = max(16, ((lanes + 15) // 16) * 16)
+                if lanes_pad <= 64 and n_v % n_k == 0:
+                    try:
+                        front_slots = fg.alloc_slots(1)
+                        conv_w_t = (
+                            gdn.conv1d.weight.reshape(C, CK)
+                            .t()
+                            .contiguous()
+                        )
+                        dt_pad = torch.zeros(
+                            lanes_pad, dtype=torch.float32, device=self.device
+                        )
+                        an_pad = torch.zeros_like(dt_pad)
+                        dt_rep = gdn._dt_bias32().repeat(T)
+                        an_rep = gdn._a_neg().repeat(T)
+                        dt_pad[:lanes].copy_(dt_rep.to(self.device))
+                        an_pad[:lanes].copy_(an_rep.to(self.device))
+                        qkv_stride = (
+                            C + int(gdn.z_local) + 2 * int(gdn.local_v_heads)
+                        )
+                        layer_state.update(
+                            {
+                                "front_enabled": True,
+                                "front_slots": front_slots,
+                                "front_blocks": 2 * n_k + n_v,
+                                "front_params": torch.tensor(
+                                    [
+                                        T,
+                                        n_k,
+                                        n_v,
+                                        128,
+                                        128,
+                                        CK,
+                                        C,
+                                        lanes_pad,
+                                        qkv_stride,
+                                    ],
+                                    dtype=torch.int32,
+                                    device=self.device,
+                                ),
+                                "qkv_stride": qkv_stride,
+                                "conv_w_t": conv_w_t,
+                                "dt_pad": dt_pad,
+                                "an_pad": an_pad,
+                                "q_out": torch.zeros(
+                                    T,
+                                    n_v,
+                                    128,
+                                    dtype=torch.float32,
+                                    device=self.device,
+                                ),
+                                "k_out": torch.zeros(
+                                    T,
+                                    n_v,
+                                    128,
+                                    dtype=torch.float32,
+                                    device=self.device,
+                                ),
+                                "v_out": torch.zeros(
+                                    T,
+                                    n_v,
+                                    128,
+                                    dtype=torch.float16,
+                                    device=self.device,
+                                ),
+                                "decay_out": torch.zeros(
+                                    T,
+                                    n_v,
+                                    dtype=torch.float32,
+                                    device=self.device,
+                                ),
+                                "beta_out": torch.zeros(
+                                    T,
+                                    n_v,
+                                    dtype=torch.float32,
+                                    device=self.device,
+                                ),
+                            }
+                        )
+                    except Exception as exc:
+                        print(
+                            f"[qwen4-fused-gdn] front init skipped layer {i}: {exc}",
+                            flush=True,
+                        )
+                        layer_state["front_enabled"] = False
+            self._fused_gdn_layers[i] = layer_state
         if self._fused_gdn_layers:
             self._fused_gdn = fg
             st = self._fused_gdn_layers[min(self._fused_gdn_layers)]
+            n_front = sum(
+                1
+                for v in self._fused_gdn_layers.values()
+                if v.get("front_enabled")
+            )
             print(
                 f"[qwen4-fused-gdn] target T={T} layers="
                 f"{sorted(self._fused_gdn_layers)} blocks={st['blocks']} "
-                f"rows={st['rows']}",
+                f"rows={st['rows']} front_layers={n_front}",
                 flush=True,
             )
 
@@ -596,59 +716,49 @@ class SpecTargetGraphRunner(_GraphBase):
             [gdn.qkv_local, gdn.z_local, gdn.local_v_heads, gdn.local_v_heads],
             dim=-1,
         )
-        ratio = gdn.local_v_heads // gdn.local_k_heads
-        q_dim = gdn.local_k_heads * gdn.head_k_dim
-        v_dim = gdn.local_v_heads * gdn.head_v_dim
-        qk_scale = gdn.head_k_dim ** -0.5
-        w_conv = gdn.conv1d.weight
-        conv_state = self.gdn_conv[layer_idx]
-        ssm = self.gdn_ssm[layer_idx]
-        xin = torch.cat([conv_state, qkv], dim=0)
-        y = F.conv1d(
-            xin.transpose(0, 1).unsqueeze(0), w_conv, groups=gdn.qkv_local
-        )
-        y = y.squeeze(0).transpose(0, 1)
-        y = F.silu(y)
-        if gdn.conv_kernel > 1:
-            for t in range(T):
-                self.gdn_snap_conv[layer_idx][t].copy_(
-                    xin[t : t + gdn.conv_kernel - 1]
-                )
-            conv_state.copy_(xin[-(gdn.conv_kernel - 1) :])
-        q, k, v = y.split([q_dim, q_dim, v_dim], dim=-1)
-        q = q.view(T, gdn.local_k_heads, gdn.head_k_dim).float()
-        k = k.view(T, gdn.local_k_heads, gdn.head_k_dim).float()
-        v = v.view(T, gdn.local_v_heads, gdn.head_v_dim)
-        qk = torch.cat([q, k], dim=1)
-        qk = qk * torch.rsqrt((qk * qk).sum(-1, keepdim=True) + 1e-6)
-        q, k = qk.split([gdn.local_k_heads, gdn.local_k_heads], dim=1)
-        q = q * qk_scale
-        if ratio != 1:
-            q = q.repeat_interleave(ratio, dim=1)
-            k = k.repeat_interleave(ratio, dim=1)
-        a_s = a.float() + gdn._dt_bias32().unsqueeze(0)
-        g = gdn._a_neg().unsqueeze(0) * F.softplus(a_s)  # [T, HV]
-        beta = torch.sigmoid(b.float())  # [T, HV]
         z_s = z.view(T, gdn.local_v_heads, gdn.head_v_dim)
+        ssm = self.gdn_ssm[layer_idx]
         fg_state = self._fused_gdn_layers.get(layer_idx)
-        if fg_state is not None and self._fused_gdn is not None:
-            q_c = q if q.is_contiguous() else q.contiguous()
-            k_c = k if k.is_contiguous() else k.contiguous()
-            v_c = v if v.is_contiguous() else v.contiguous()
-            decay = torch.exp(g)  # [T, HV] fp32
+        if (
+            fg_state is not None
+            and self._fused_gdn is not None
+            and fg_state.get("front_enabled")
+            and int(proj.shape[1]) == int(fg_state["qkv_stride"])
+        ):
+            # Fused front-end + fused recurrence: two raw AICore launches on
+            # the capture stream, no intermediate torch ops in between.
+            a_c = a.contiguous()
+            b_c = b.contiguous()
             o = self.gdn_o[layer_idx]
             stream_ptr = int(getattr(self, "_capture_stream_raw", 0) or 0)
-            # Flush queued torch_npu ops so the raw kernel is recorded after
-            # the torch nodes that produce its inputs.
             _fused_gdn.flush_task_queue(self.device)
+            self._fused_gdn.launch_gdn_front(
+                int(fg_state["front_slots"][0]),
+                int(fg_state["front_blocks"]),
+                int(proj.data_ptr()),
+                int(a_c.data_ptr()),
+                int(b_c.data_ptr()),
+                int(fg_state["conv_w_t"].data_ptr()),
+                int(fg_state["dt_pad"].data_ptr()),
+                int(fg_state["an_pad"].data_ptr()),
+                int(self.gdn_conv[layer_idx].data_ptr()),
+                int(self._gdn_conv_snap_base[layer_idx].data_ptr()),
+                int(fg_state["q_out"].data_ptr()),
+                int(fg_state["k_out"].data_ptr()),
+                int(fg_state["v_out"].data_ptr()),
+                int(fg_state["decay_out"].data_ptr()),
+                int(fg_state["beta_out"].data_ptr()),
+                int(fg_state["front_params"].data_ptr()),
+                stream_ptr,
+            )
             self._fused_gdn.launch_gdn_recurrent(
                 int(fg_state["slots"][0]),
                 int(fg_state["blocks"]),
-                int(q_c.data_ptr()),
-                int(k_c.data_ptr()),
-                int(v_c.data_ptr()),
-                int(decay.data_ptr()),
-                int(beta.data_ptr()),
+                int(fg_state["q_out"].data_ptr()),
+                int(fg_state["k_out"].data_ptr()),
+                int(fg_state["v_out"].data_ptr()),
+                int(fg_state["decay_out"].data_ptr()),
+                int(fg_state["beta_out"].data_ptr()),
                 int(ssm.data_ptr()),
                 int(self._gdn_snap_base[layer_idx].data_ptr()),
                 int(o.data_ptr()),
@@ -656,24 +766,79 @@ class SpecTargetGraphRunner(_GraphBase):
                 stream_ptr,
             )
         else:
-            o = torch.empty(
-                T,
-                gdn.local_v_heads,
-                gdn.head_v_dim,
-                dtype=torch.float32,
-                device=self.device,
+            ratio = gdn.local_v_heads // gdn.local_k_heads
+            q_dim = gdn.local_k_heads * gdn.head_k_dim
+            v_dim = gdn.local_v_heads * gdn.head_v_dim
+            qk_scale = gdn.head_k_dim ** -0.5
+            w_conv = gdn.conv1d.weight
+            conv_state = self.gdn_conv[layer_idx]
+            xin = torch.cat([conv_state, qkv], dim=0)
+            y = F.conv1d(
+                xin.transpose(0, 1).unsqueeze(0), w_conv, groups=gdn.qkv_local
             )
-            for t in range(T):
-                self.gdn_snap_ssm[layer_idx][t].copy_(ssm)
-                decay = torch.exp(g[t]).view(gdn.local_v_heads, 1, 1)
-                ssm.mul_(decay)
-                kt = k[t]
-                vt = v[t].float()
-                proj_t = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
-                vhat = (vt - proj_t) * beta[t].unsqueeze(-1)
-                ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
-                qt = q[t]
-                o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
+            y = y.squeeze(0).transpose(0, 1)
+            y = F.silu(y)
+            if gdn.conv_kernel > 1:
+                for t in range(T):
+                    self.gdn_snap_conv[layer_idx][t].copy_(
+                        xin[t : t + gdn.conv_kernel - 1]
+                    )
+                conv_state.copy_(xin[-(gdn.conv_kernel - 1) :])
+            q, k, v = y.split([q_dim, q_dim, v_dim], dim=-1)
+            q = q.view(T, gdn.local_k_heads, gdn.head_k_dim).float()
+            k = k.view(T, gdn.local_k_heads, gdn.head_k_dim).float()
+            v = v.view(T, gdn.local_v_heads, gdn.head_v_dim)
+            qk = torch.cat([q, k], dim=1)
+            qk = qk * torch.rsqrt((qk * qk).sum(-1, keepdim=True) + 1e-6)
+            q, k = qk.split([gdn.local_k_heads, gdn.local_k_heads], dim=1)
+            q = q * qk_scale
+            if ratio != 1:
+                q = q.repeat_interleave(ratio, dim=1)
+                k = k.repeat_interleave(ratio, dim=1)
+            a_s = a.float() + gdn._dt_bias32().unsqueeze(0)
+            g = gdn._a_neg().unsqueeze(0) * F.softplus(a_s)  # [T, HV]
+            beta = torch.sigmoid(b.float())  # [T, HV]
+            if fg_state is not None and self._fused_gdn is not None:
+                q_c = q if q.is_contiguous() else q.contiguous()
+                k_c = k if k.is_contiguous() else k.contiguous()
+                v_c = v if v.is_contiguous() else v.contiguous()
+                decay = torch.exp(g)  # [T, HV] fp32
+                o = self.gdn_o[layer_idx]
+                stream_ptr = int(getattr(self, "_capture_stream_raw", 0) or 0)
+                _fused_gdn.flush_task_queue(self.device)
+                self._fused_gdn.launch_gdn_recurrent(
+                    int(fg_state["slots"][0]),
+                    int(fg_state["blocks"]),
+                    int(q_c.data_ptr()),
+                    int(k_c.data_ptr()),
+                    int(v_c.data_ptr()),
+                    int(decay.data_ptr()),
+                    int(beta.data_ptr()),
+                    int(ssm.data_ptr()),
+                    int(self._gdn_snap_base[layer_idx].data_ptr()),
+                    int(o.data_ptr()),
+                    int(fg_state["params"].data_ptr()),
+                    stream_ptr,
+                )
+            else:
+                o = torch.empty(
+                    T,
+                    gdn.local_v_heads,
+                    gdn.head_v_dim,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                for t in range(T):
+                    self.gdn_snap_ssm[layer_idx][t].copy_(ssm)
+                    decay = torch.exp(g[t]).view(gdn.local_v_heads, 1, 1)
+                    ssm.mul_(decay)
+                    kt = k[t]
+                    vt = v[t].float()
+                    proj_t = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
+                    vhat = (vt - proj_t) * beta[t].unsqueeze(-1)
+                    ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
+                    qt = q[t]
+                    o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
         o_norm = gdn._rmsnorm_gated(o, z_s, gdn.norm.weight)
         out = F.linear(o_norm.reshape(T, -1), gdn.out_proj.weight)
         return self.tp.all_reduce(out)
