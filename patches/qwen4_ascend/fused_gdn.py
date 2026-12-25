@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Runtime loader for the Qwen4 AscendC fused GDN recurrence kernel (910A).
+
+The kernel (``fused/kernels/qwen4_gdn_recurrent.o``) is compiled from
+``fused/gdn_recurrent_kernel.cpp`` with ``ccec --cce-aicore-arch=dav-c100``.
+It fuses the per-token GDN recurrence, state update, per-token rollback
+snapshots and output projection into one AICore kernel launched through
+``libqwen4_fused.so`` (``rtKernelLaunchWithFlagV2`` so manual ACL model-RI
+capture/replay works on 910A).
+
+If the library/kernel is missing or the geometry is unsupported, callers
+fall back to the pure-torch recurrence path.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+from pathlib import Path
+
+import torch
+
+FUSED_DIR = Path(__file__).resolve().parent / "fused"
+FUSED_LIB = os.environ.get("QWEN4_FUSED_LIB", str(FUSED_DIR / "libqwen4_fused.so"))
+FUSED_KERNEL_DIR = os.environ.get(
+    "QWEN4_FUSED_KERNELS", str(FUSED_DIR / "kernels")
+)
+GDN_REC_KERNEL = "qwen4_gdn_recurrent"
+FUSED_SLOT_MAX = 127
+
+
+class FusedGdnUnavailable(RuntimeError):
+    pass
+
+
+class FusedGdn:
+    """Process-wide singleton holding loaded kernel handles and launch slots."""
+
+    _instance: "FusedGdn | None" = None
+    _failed = False
+
+    @classmethod
+    def get(cls) -> "FusedGdn | None":
+        if os.environ.get("QWEN4_FUSED_GDN", "1") in ("", "0", "false", "False"):
+            return None
+        if cls._failed:
+            return None
+        if cls._instance is None:
+            try:
+                cls._instance = cls()
+            except Exception as exc:  # pragma: no cover - depends on machine
+                cls._failed = True
+                print(f"[qwen4-fused-gdn] disabled: {exc}", flush=True)
+                return None
+        return cls._instance
+
+    def __init__(self) -> None:
+        if not os.path.exists(FUSED_LIB):
+            raise FusedGdnUnavailable(f"missing {FUSED_LIB}")
+        self._lib = ctypes.CDLL(FUSED_LIB)
+        self._lib.qwen4_fused_init.argtypes = [ctypes.c_int]
+        self._lib.qwen4_fused_init.restype = ctypes.c_int
+        self._lib.qwen4_fused_register.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+        ]
+        self._lib.qwen4_fused_register.restype = ctypes.c_void_p
+        self._lib.qwen4_gdn_recurrent_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ] + [ctypes.c_void_p] * 9 + [ctypes.c_void_p]
+        self._lib.qwen4_gdn_recurrent_launch.restype = ctypes.c_int
+        rc = self._lib.qwen4_fused_init(0)
+        if rc != 0:
+            raise FusedGdnUnavailable(f"qwen4_fused_init failed: {rc}")
+        obj = os.path.join(FUSED_KERNEL_DIR, GDN_REC_KERNEL + ".o")
+        if not os.path.exists(obj):
+            raise FusedGdnUnavailable(f"missing kernel {obj}")
+        name = GDN_REC_KERNEL.encode()
+        hdl = self._lib.qwen4_fused_register(obj.encode(), name)
+        if not hdl:
+            raise FusedGdnUnavailable(f"qwen4_fused_register failed for {obj}")
+        self._hdl = hdl
+        self._name = name
+        self._next_slot = 1
+
+    def alloc_slots(self, count: int) -> list[int]:
+        start = self._next_slot
+        self._next_slot += int(count)
+        if self._next_slot > FUSED_SLOT_MAX:
+            raise FusedGdnUnavailable("fused GDN launch slot table exhausted")
+        return list(range(start, start + count))
+
+    def launch_gdn_recurrent(
+        self,
+        slot: int,
+        blocks: int,
+        q_ptr: int,
+        k_ptr: int,
+        v_ptr: int,
+        decay_ptr: int,
+        beta_ptr: int,
+        state_ptr: int,
+        snap_ptr: int,
+        o_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        rc = self._lib.qwen4_gdn_recurrent_launch(
+            ctypes.c_void_p(self._hdl),
+            self._name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(q_ptr),
+            ctypes.c_void_p(k_ptr),
+            ctypes.c_void_p(v_ptr),
+            ctypes.c_void_p(decay_ptr),
+            ctypes.c_void_p(beta_ptr),
+            ctypes.c_void_p(state_ptr),
+            ctypes.c_void_p(snap_ptr),
+            ctypes.c_void_p(o_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_gdn_recurrent_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+
+def flush_task_queue(device: torch.device) -> None:
+    """Drain the torch_npu host task queue onto the capture stream."""
+    with torch.npu.stream(torch.npu.default_stream(device)):
+        torch.npu.current_stream(device).synchronize()
+
+
+def choose_launch_blocks(hv: int, v: int, max_blocks: int = 32) -> tuple[int, int]:
+    """Return (blocks, rows_per_block) for the V-row parallel recurrence."""
+    nsplit = min(max(1, v // 16), max(1, max_blocks // max(1, hv)))
+    while nsplit > 1 and (v % nsplit) != 0:
+        nsplit -= 1
+    rows = v // nsplit
+    if rows < 8 and nsplit > 1:
+        nsplit = max(1, v // 16)
+        while nsplit > 1 and (v % nsplit) != 0:
+            nsplit -= 1
+        rows = v // nsplit
+    return hv * nsplit, rows
+
+
+__all__ = [
+    "FusedGdn",
+    "FusedGdnUnavailable",
+    "flush_task_queue",
+    "choose_launch_blocks",
+]

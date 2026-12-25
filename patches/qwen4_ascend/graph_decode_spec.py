@@ -27,6 +27,7 @@ import torch.nn.functional as F
 
 from .graph_decode import KeepOutputs, RawHccl, _Acl
 from . import fa910a as _fa910a
+from . import fused_gdn as _fused_gdn
 
 _SHARED_HCCL: RawHccl | None = None
 
@@ -238,6 +239,8 @@ class SpecTargetGraphRunner(_GraphBase):
         self.kv_v: dict[int, torch.Tensor] = {}
         self.gdn_conv: dict[int, torch.Tensor] = {}
         self.gdn_ssm: dict[int, torch.Tensor] = {}
+        self.gdn_o: dict[int, torch.Tensor] = {}
+        self._gdn_snap_base: dict[int, torch.Tensor] = {}
         self.gdn_snap_conv: dict[int, list[torch.Tensor]] = {}
         self.gdn_snap_ssm: dict[int, list[torch.Tensor]] = {}
         self.ple_conv: dict[int, torch.Tensor] = {}
@@ -273,9 +276,29 @@ class SpecTargetGraphRunner(_GraphBase):
                 self.gdn_snap_conv[i] = [
                     torch.empty_like(self.gdn_conv[i]) for _ in range(T)
                 ]
+                # One contiguous [T, HV, V, K] allocation so the fused
+                # recurrence kernel can write per-token snapshots with a
+                # single base pointer; list views keep the rollback code
+                # unchanged.
+                snap_base = torch.empty(
+                    T,
+                    gdn.local_v_heads,
+                    gdn.head_v_dim,
+                    gdn.head_k_dim,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                self._gdn_snap_base[i] = snap_base
                 self.gdn_snap_ssm[i] = [
-                    torch.empty_like(self.gdn_ssm[i]) for _ in range(T)
+                    snap_base[t] for t in range(T)
                 ]
+                self.gdn_o[i] = torch.zeros(
+                    T,
+                    gdn.local_v_heads,
+                    gdn.head_v_dim,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
             if layer.ple is not None:
                 ple = layer.ple
                 self.ple_conv[i] = torch.zeros(
@@ -292,6 +315,7 @@ class SpecTargetGraphRunner(_GraphBase):
                 )
                 self.ple_ctx[i] = [ple.eos_token_id] * ple.ngram_ctx_len
         self._init_fa()
+        self._init_fused_gdn()
 
     def _init_fa(self) -> None:
         self._fa = _fa910a.Fa910a.get()
@@ -366,6 +390,61 @@ class SpecTargetGraphRunner(_GraphBase):
             print(
                 f"[qwen4-fa910a] target T={self.T} FA layers="
                 f"{sorted(self._fa_layers)}",
+                flush=True,
+            )
+
+    def _init_fused_gdn(self) -> None:
+        """Prepare per-layer launch slots for the AscendC GDN recurrence."""
+        self._fused_gdn = None
+        self._fused_gdn_layers: dict[int, dict[str, Any]] = {}
+        fg = _fused_gdn.FusedGdn.get()
+        if fg is None:
+            return
+        if self.dtype != torch.float16:
+            return
+        T = self.T
+        if T < 1 or T > 8:
+            return
+        max_blocks = 32
+        try:
+            env_blocks = int(os.environ.get("QWEN4_FUSED_GDN_BLOCKS", "0"))
+            if env_blocks > 0:
+                max_blocks = env_blocks
+        except ValueError:
+            pass
+        for i, layer in enumerate(self.text.layers):
+            gdn = layer.linear_attn
+            if gdn is None:
+                continue
+            HV = int(gdn.local_v_heads)
+            V = int(gdn.head_v_dim)
+            K = int(gdn.head_k_dim)
+            # The kernel reduces two 64-float halves along K and keeps the
+            # decay/beta vectors in a 64-float UB staging buffer.
+            if K != 128 or V % 16 != 0 or HV <= 0 or T * HV > 64:
+                continue
+            blocks, rows = _fused_gdn.choose_launch_blocks(HV, V, max_blocks)
+            if rows < 8 or blocks % HV != 0:
+                continue
+            try:
+                slots = fg.alloc_slots(1)
+            except Exception:
+                continue
+            self._fused_gdn_layers[i] = {
+                "slots": slots,
+                "blocks": blocks,
+                "rows": rows,
+                "params": torch.tensor(
+                    [T, HV, V, K], dtype=torch.int32, device=self.device
+                ),
+            }
+        if self._fused_gdn_layers:
+            self._fused_gdn = fg
+            st = self._fused_gdn_layers[min(self._fused_gdn_layers)]
+            print(
+                f"[qwen4-fused-gdn] target T={T} layers="
+                f"{sorted(self._fused_gdn_layers)} blocks={st['blocks']} "
+                f"rows={st['rows']}",
                 flush=True,
             )
 
@@ -551,20 +630,50 @@ class SpecTargetGraphRunner(_GraphBase):
         g = gdn._a_neg().unsqueeze(0) * F.softplus(a_s)  # [T, HV]
         beta = torch.sigmoid(b.float())  # [T, HV]
         z_s = z.view(T, gdn.local_v_heads, gdn.head_v_dim)
-        o = torch.empty(
-            T, gdn.local_v_heads, gdn.head_v_dim, dtype=torch.float32, device=self.device
-        )
-        for t in range(T):
-            self.gdn_snap_ssm[layer_idx][t].copy_(ssm)
-            decay = torch.exp(g[t]).view(gdn.local_v_heads, 1, 1)
-            ssm.mul_(decay)
-            kt = k[t]
-            vt = v[t].float()
-            proj_t = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
-            vhat = (vt - proj_t) * beta[t].unsqueeze(-1)
-            ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
-            qt = q[t]
-            o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
+        fg_state = self._fused_gdn_layers.get(layer_idx)
+        if fg_state is not None and self._fused_gdn is not None:
+            q_c = q if q.is_contiguous() else q.contiguous()
+            k_c = k if k.is_contiguous() else k.contiguous()
+            v_c = v if v.is_contiguous() else v.contiguous()
+            decay = torch.exp(g)  # [T, HV] fp32
+            o = self.gdn_o[layer_idx]
+            stream_ptr = int(getattr(self, "_capture_stream_raw", 0) or 0)
+            # Flush queued torch_npu ops so the raw kernel is recorded after
+            # the torch nodes that produce its inputs.
+            _fused_gdn.flush_task_queue(self.device)
+            self._fused_gdn.launch_gdn_recurrent(
+                int(fg_state["slots"][0]),
+                int(fg_state["blocks"]),
+                int(q_c.data_ptr()),
+                int(k_c.data_ptr()),
+                int(v_c.data_ptr()),
+                int(decay.data_ptr()),
+                int(beta.data_ptr()),
+                int(ssm.data_ptr()),
+                int(self._gdn_snap_base[layer_idx].data_ptr()),
+                int(o.data_ptr()),
+                int(fg_state["params"].data_ptr()),
+                stream_ptr,
+            )
+        else:
+            o = torch.empty(
+                T,
+                gdn.local_v_heads,
+                gdn.head_v_dim,
+                dtype=torch.float32,
+                device=self.device,
+            )
+            for t in range(T):
+                self.gdn_snap_ssm[layer_idx][t].copy_(ssm)
+                decay = torch.exp(g[t]).view(gdn.local_v_heads, 1, 1)
+                ssm.mul_(decay)
+                kt = k[t]
+                vt = v[t].float()
+                proj_t = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
+                vhat = (vt - proj_t) * beta[t].unsqueeze(-1)
+                ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
+                qt = q[t]
+                o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
         o_norm = gdn._rmsnorm_gated(o, z_s, gdn.norm.weight)
         out = F.linear(o_norm.reshape(T, -1), gdn.out_proj.weight)
         return self.tp.all_reduce(out)

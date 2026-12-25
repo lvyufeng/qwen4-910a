@@ -424,6 +424,70 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
   `libqwen4_fa.so`，重建需要 h3-910a 的 `flash_attention` TBE 包（见
   `fa910a/Makefile` 与 `fa910a/build_kernel.py`）。
 
+### 3.8 AscendC 融合 GDN 递推 kernel（2026-12-25）
+
+- **动机与拆分**：对 GDN 层做独立图内 microbench（每层 0.661 ms，扣除
+  0.067 ms 空 RI 同步后约 0.594 ms），其中 GDN attention 占 0.319 ms。
+  把 attention 拆成 `in_proj` 0.026、`conv+silu+state` 0.080、`prep` 0.034、
+  `recurrence_T2` 0.099、`rmsnorm_gated` 0.009、`out_proj` 0.011、
+  all-reduce 0.028 ms；**逐 token 递推（53 个 op/层）是最大的单块**，且包含
+  2 次 `bmm`、状态更新和回滚快照拷贝，适合先融合成自定义 AscendC kernel。
+- **内核实现**：`patches/qwen4_ascend/fused/gdn_recurrent_kernel.cpp` 用
+  AscendC C++ 编写，用 `ccec --cce-aicore-arch=dav-c100 --cce-aicore-only`
+  直接编译为 `.o`（CANN 9.2 的 `tikcpp/tikcfw` / `asc` 头文件支持 dav-c100）。
+  每个 block 负责一个 head 的一段连续 V 行（TP8：HV=4，32 blocks × 16 行；
+  TP4：HV=8，32 blocks × 32 行），在 UB 内完成：
+  `snapshot → decay → proj = ssm·k → vhat = (v-proj)·beta →
+  ssm += vhat⊗k → o = ssm·q`，并以 `[T,HV,V,K]` 连续快照布局写回
+  每 token 的 rollback 快照。V 行之间相互独立，这是可并行化的关键。
+- **launcher 与图内集成**：`fused/qwen4_fused_lib.c` 沿用 FA 的
+  `rtKernelLaunchWithFlagV2` + `rtArgsEx_t` 静态 slot 方案（model RI replay
+  必需），编译为 `libqwen4_fused.so`；`fused_gdn.py` 负责加载内核、
+  `flush_task_queue` 和 launch slot 管理。`SpecTargetGraphRunner` 在
+  `_gdn_forward_graph` 中默认对全部 30 个 GDN 层启用：
+  - `gdn_snap_ssm[i]` 改为一次分配 `[T,HV,V,K]` 连续张量再取 `[t]` view，
+    其余回滚代码不变；
+  - 每层新增静态 `gdn_o[i]` 输出 buffer 与 `[T,HV,V,K]` 参数张量；
+  - 在 raw kernel 前执行一次 `flush_task_queue`，使 torch 计算的
+    `q/k/v/decay/beta` 节点在图中排在 kernel 之前；
+  - `v` 在原图中是 split 得到的非连续 view，这里显式 `.contiguous()`
+    后传入（2 KB 级别拷贝）；`q/k` 已连续。
+  - 捕获 op 数从 7492 降到 6022（每 GDN 层减少 49 个 op），all-reduce
+    次数保持 81 次不变。
+- **数值验证**：`scripts/test_fused_gdn_recurrent.py` 对比 torch 参考
+  （T=2，TP8 `HV=4,V=K=128` 与 TP4 `HV=8`，blocks=4/8/16/32）：
+  `state` / 快照 / 输出最大误差 **2.98e-8 / 2.98e-8 / 4.47e-8**；在
+  `aclmdlRI` capture + replay 下误差同为 4.47e-8。真机 8 rank 模型验证
+  首次请求输出连贯（"The capital of France is Paris..."），30 层均成功启用。
+- **踩坑记录**：
+  - dav-c100 向量指令（`VADD`/`VCADD` 等）的 UB 地址要求 32B 对齐；
+    `red_ub[1]`（4B 偏移）会触发 `Illegal instruction ... unaligned UUB
+    addresses`，改为 `red_ub[8]`（32B 偏移）并保证 `b_red` 分配 16 个 float。
+  - 标量 `GetValue/SetValue` 与向量/MTE 之间必须显式
+    `SetFlag/WaitFlag<V_S>`、`S_V`、`S_MTE3`、`MTE2_S`；`PipeBarrier<PIPE_ALL>`
+    不足以同步标量流水。
+  - 连续两次依赖的向量指令之间（如 `Sub` → `Muls`）需要
+    `PipeBarrier<PIPE_V>()`。
+  - `WholeReduceSum` 在 c100 上按 64 个 fp32 元素一次，K=128 需拆成
+    两个 64 元素和再相加；`red_ub[8]` 越界会覆盖后续 `b_k` buffer，导致
+    状态更新看似"无操作"，这是调试中出现的真实问题。
+- **实测性能（TP8，FP16，greedy，单请求）**：
+  - target 图执行（`/tmp/qwen4_profile_on` 采集）由 masked TBE FA 后的
+    **约 32.0 ms** 降至 **30.30 ms**（-1.7 ms/step，约 -5.3%）；
+  - 32 token 端到端（`usage.completion_tokens` 口径）：非流式
+    **24.4–25.9 tok/s**（5 次 25.57/25.33/25.94/23.29/24.37，平均约 24.9），
+    相比集成前约 22.9 tok/s（21.9–24.1）提升约 8%；流式暖 TTFT
+    0.36–0.42 s，decode 段 **33.9–34.5 tok/s**（集成前约 32.8 tok/s）。
+    端到端仍有 MTP acceptance/分支翻转带来的波动，target 图 device 时间下降
+    是更直接的指标。
+- **开关与限制**：`QWEN4_FUSED_GDN=0` 回退纯 torch 递推；默认在 FP16、
+  `K==128`、`V%16==0`、`T<=8` 且 `T*HV<=64` 时对符合条件的 GDN 层开启，
+  其他形状（如 tiny 模型）自动回退。`QWEN4_FUSED_GDN_BLOCKS` 可覆盖
+  block 数上限（默认 32）。当前只融合了逐 token 递推；`conv+silu`、
+  L2 norm/门控准备、`rmsnorm_gated` 以及 HC/MoE 仍待后续 kernel 覆盖。
+  重建方式：在 910A 机器上执行
+  `cd patches/qwen4_ascend/fused && make`（同时编译 `.so` 和 `.o`）。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度会触发首次编译**：当前 bucket 只固定了 MoE/HC 的 T（16），
@@ -450,12 +514,13 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
    机器有 755GB，足够，但多实例部署需计入 host RAM。
 8. **vision 仍不支持**：只加载文本主干与 MTP 权重；vision 塔权重加载时跳过
    （loader 报告 `ignored_aux: 394` 含 vision 等 aux 权重）。
-9. **未达到 100 tok/s 目标**：MTP + 图路径实测端到端约 **23 tok/s**、decode
-   段约 **31 tok/s**（k=1，TP8，greedy，32 token），距离单路 >100 tok/s
-   仍有约 3–4× 差距。主要受 target 图 35 ms/step（40 层纯 torch MoE/线性 +
-   QSA fp32 attention）限制；TBE/TIK FA 原型在 model RI 捕获下 replay 报
-   MTE 无效 GM 地址，尚未集成。后续方向：TBE FA、MoE/线性算子融合、host 与
-  target 执行重叠、图内多步/更深的 MTP 验证。
+9. **未达到 100 tok/s 目标**：MTP + 图路径实测端到端约 **24–26 tok/s**、
+   decode 段约 **34 tok/s**（k=1，TP8，greedy，32 token），距离单路
+   >100 tok/s 仍有约 3–4× 差距。主要受 target 图 **30.3 ms/step** 限制
+   （已集成 masked TBE FA 与 AscendC GDN 递推 kernel；剩余热点是 40 层
+   MoE、HC mixer、GDN conv/prep 以及 host 侧调度/拒绝采样）。后续方向：
+   GDN 前端与递推进一步融合、MoE/HC 融合 kernel、host 与 target 执行重叠、
+   图内多步/更深的 MTP 验证。
 10. **MTP greedy 分支非确定性**：MTP + 图路径下同一 prompt 重复运行仍可能出现
     "Germany is Berlin" / "Spain is Madrid" 等正确但非预期的分支翻转（详见 3.6.4）；
   旧非 MTP 也有类似近 tie 翻转，但 MTP 路径频率更高，根因尚未完全定位。

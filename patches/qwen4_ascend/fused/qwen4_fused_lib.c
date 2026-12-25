@@ -1,0 +1,129 @@
+/***
+ * Minimal ACL runtime launcher for Qwen4 AscendC fused kernels (910A).
+ *
+ * Model-RI capture/replay needs `rtKernelLaunchWithFlagV2` + static per-slot
+ * argument storage (the legacy rtKernelLaunch path replays stale host args).
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "acl/acl.h"
+#include "rt_external_kernel.h"
+#include "runtime/kernel.h"
+
+static int g_inited = 0;
+
+#define FUSED_MAX 32
+static struct {
+    void *hdl;
+    char *name;
+    void *obj;
+} g_tab[FUSED_MAX];
+static int g_tab_n = 0;
+
+#define FUSED_SLOT_MAX 128
+typedef struct {
+    void *q;
+    void *k;
+    void *v;
+    void *decay;
+    void *beta;
+    void *state;
+    void *snap;
+    void *o;
+    void *params;
+} gdn_recurrent_args_t;
+static gdn_recurrent_args_t g_gdn_args[FUSED_SLOT_MAX];
+static rtArgsEx_t g_gdn_rt_args[FUSED_SLOT_MAX];
+
+int qwen4_fused_init(int force) {
+    if (g_inited) return 0;
+    aclError rc = aclInit(NULL);
+    if (rc != ACL_SUCCESS && rc != ACL_ERROR_REPEAT_INITIALIZE) {
+        if (force) return -1;
+    }
+    if (force) {
+        if (aclrtSetDevice(0) != ACL_SUCCESS) return -1;
+    }
+    g_inited = 1;
+    return 0;
+}
+
+void *qwen4_fused_register(const char *obj_path, const char *kernel_name) {
+    FILE *f = fopen(obj_path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0) {
+        fclose(f);
+        return NULL;
+    }
+    void *buf = malloc((size_t)n);
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        fclose(f);
+        free(buf);
+        return NULL;
+    }
+    fclose(f);
+    rtDevBinary_t bin;
+    bin.magic = RT_DEV_BINARY_MAGIC_ELF;
+    bin.version = 0;
+    bin.data = buf;
+    bin.length = (uint64_t)n;
+    void *hdl = NULL;
+    if (rtDevBinaryRegister(&bin, &hdl) != 0) {
+        free(buf);
+        return NULL;
+    }
+    char *kn = (char *)malloc(strlen(kernel_name) + 1);
+    strcpy(kn, kernel_name);
+    if (rtFunctionRegister(hdl, kn, kn, NULL, 0) != 0) {
+        free(kn);
+        free(buf);
+        return NULL;
+    }
+    if (g_tab_n < FUSED_MAX) {
+        g_tab[g_tab_n].hdl = hdl;
+        g_tab[g_tab_n].name = kn;
+        g_tab[g_tab_n].obj = buf;
+        g_tab_n++;
+    }
+    return hdl;
+}
+
+static const char *find_stub(void *hdl) {
+    for (int i = 0; i < g_tab_n; i++) {
+        if (g_tab[i].hdl == hdl) return g_tab[i].name;
+    }
+    return NULL;
+}
+
+int qwen4_gdn_recurrent_launch(
+    void *hdl, const char *kernel_name, uint32_t num_blocks, int slot,
+    void *q, void *k, void *v, void *decay, void *beta, void *state,
+    void *snap, void *o, void *params, void *stream) {
+    (void)kernel_name;
+    if (!hdl || slot < 0 || slot >= FUSED_SLOT_MAX) return -1;
+    const char *stub = find_stub(hdl);
+    if (!stub) return -1;
+    gdn_recurrent_args_t *a = &g_gdn_args[slot];
+    a->q = q;
+    a->k = k;
+    a->v = v;
+    a->decay = decay;
+    a->beta = beta;
+    a->state = state;
+    a->snap = snap;
+    a->o = o;
+    a->params = params;
+    rtArgsEx_t *ai = &g_gdn_rt_args[slot];
+    memset(ai, 0, sizeof(*ai));
+    ai->args = (void *)a;
+    ai->argsSize = (uint32_t)sizeof(*a);
+    ai->isNoNeedH2DCopy = 0;
+    return (int)rtKernelLaunchWithFlagV2(
+        (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);
+}

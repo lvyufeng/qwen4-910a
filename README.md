@@ -4,9 +4,10 @@
 **Qwen4-35B-A3B** 的 vLLM-Ascend 0.30 回移、纯 torch/torch_npu 模型核心、
 采样 fallback、int8 路由专家与部署脚本。
 
-> **状态：已跑通并完成真机实测（2026-12-24，MTP/图捕获与 TBE FA 更新于 2026-12-25）。**
+> **状态：已跑通并完成真机实测（2026-12-24，MTP/图捕获、TBE FA 与 AscendC 融合 GDN 更新于 2026-12-25）。**
 > FP16 TP8、FP16 TP4×2、int8 路由专家 TP4×2、MTP 投机解码 + 手工
-> `aclmdlRI` 图捕获、TBE/TIK masked flash attention 均已在真机验证；
+> `aclmdlRI` 图捕获、TBE/TIK masked flash attention 与 AscendC 融合 GDN
+> 递推 kernel 均已在真机验证；
 > 完整实测数据、优化细节、W8A8 硬件探测结论和已知限制见
 > [docs/implementation.md](docs/implementation.md)。
 
@@ -36,6 +37,13 @@
   只发 1 次 masked kernel，causal+padding 由 mask 处理，无需 padding 校正。
   tiny 模型 target 图 vs eager 最差误差 1.95e-3；target 图执行 35.1→33.0 ms。
   `QWEN4_FA910A=0` 可回退纯 torch QSA。
+- **AscendC 融合 GDN 递推（2026-12-25）**：用 AscendC C++ 为 910A
+  （`dav-c100`）实现融合 GDN 递推 kernel，把每层的逐 token 递推、状态更新、
+  回滚快照和输出计算（原 53 个 torch op/层）合成 1 次 AICore launch，经
+  `rtKernelLaunchWithFlagV2` 记录进 target 图；30 个 GDN 层全部启用后
+  target 图 op 数 7492→6022，target 执行 32.0→30.3 ms（-1.7 ms/step），
+  32 token 非流式 22.9→约 24.9 tok/s、decode 段 32.8→约 34 tok/s。
+  独立内核对拍最大误差 4.5e-8；`QWEN4_FUSED_GDN=0` 可回退纯 torch 递推。
 - **2D Full Mesh**：8 卡是 2 行 × 4 列；TP4×2 让每个副本占一行 4 卡（0-3 / 4-7），
   all-reduce 留在行内 HCCS，跨行只做 DP。
 - **性能（旧基线，非 MTP，greedy 流式）**：
@@ -46,20 +54,22 @@
     可用 KV 空间 4.71→11.99GiB；TPOT ~0.30s（模拟 W8A8 比 FP16 慢约 17%）；
     两副本混合并发（A=FP16，B=w8a8）聚合吞吐 **6.56 tok/s**（另一轮 7.25 tok/s，
     存在波动）。
-- **MTP + 图捕获性能（2026-12-25，TP8，greedy，`max_tokens=32`，单请求）**：
-  - 端到端 **21.9–24.1 tok/s**（32 token / 1.33–1.46 s，中位约 22.9）；流式暖
-    TTFT **0.38–0.43 s**，decode 段 **30.9–32.8 tok/s**（中位约 32.8，k=1；
-    关闭 TBE FA 时分别约 23.4–24.0 tok/s / 31.0–31.5 tok/s，端到端差异在
-    MTP acceptance 波动范围内）。
+- **MTP + 图捕获 + 融合 kernel 性能（2026-12-25，TP8，greedy，`max_tokens=32`，单请求）**：
+  - 启用 masked TBE FA + AscendC GDN 递推后，端到端
+    **24.4–25.9 tok/s**（平均约 24.9；集成前约 22.9，范围 21.9–24.1）；
+    流式暖 TTFT **0.36–0.42 s**，decode 段 **33.9–34.5 tok/s**
+    （集成前约 32.8 tok/s，k=1）。端到端仍受 MTP acceptance/分支翻转波动影响。
   - 16 token 暖请求 wall **0.94 s**（旧非 MTP eager 约 4 s）；首次含图捕获/编译
     的冷请求约 **99 s**（关闭 FA 约 86–89 s），之后暖请求稳定。
   - 相对 MTP eager（约 5.3 tok/s）提升约 **5–6×**，相对旧非 MTP 基线（约
     3.9–4.0 tok/s）提升约 **6×**；**尚未达到单路 >100 tok/s（<10 ms/token）**，
-    主要瓶颈是 target 图约 33 ms/step（启用 masked TBE FA 后；其中 10 层 QSA
-    attention 仅约 2 ms，主体是 40 层 MoE/线性）以及约 10–20 ms/step 的
+    主要瓶颈是 target 图约 30.3 ms/step（启用 masked TBE FA 与融合 GDN 后；
+    其中 10 层 QSA attention 约 5.9 ms，其余主体是 40 层 MoE/线性与
+    GDN conv/门控）以及约 10–20 ms/step 的
     host/调度开销。详见
     [docs/implementation.md](docs/implementation.md#36-mtp-投机解码与手工图捕获2026-12-25)
-    与 [3.7 节](docs/implementation.md#37-tbetik-flashattention-集成qsa2026-12-25)。
+    、[3.7 节](docs/implementation.md#37-tbetik-flashattention-集成qsa2026-12-25)
+    与 [3.8 节](docs/implementation.md#38-ascendc-融合-gdn-递推-kernel2026-12-25)。
 - **W8A8 硬件限制**：实测 910A + CANN 9.2 上
   `npu_quant_matmul` / `npu_trans_quant_param` / `npu_weight_quant_batchmatmul`
   均返回 ACLNN error（361001/161001），`torch._int_mm` 回退 CPU。
@@ -124,6 +134,8 @@ qwen4-910a/
 │   │   ├── graph_decode_spec.py # MTP target/draft 固定 T 验证图
 │   │   ├── fa910a.py         # TBE/TIK FA 内核加载与 launch slot 管理
 │   │   ├── fa910a/           # C launcher 源码、masked 内核 .o/.json、构建脚本
+│   │   ├── fused_gdn.py      # AscendC 融合 GDN 递推内核加载与 launch slot 管理
+│   │   ├── fused/            # AscendC kernel 源码、C launcher、Makefile、预编译 .o/.so
 │   │   ├── ngram_state.py    # 投机解码 host token 历史 / ngram context
 │   │   ├── vllm_model.py     # vLLM V2 adapter（bucket padding、logits）
 │   │   └── sampling_fallback.py  # V2 sampler torch fallback + fast paths
@@ -138,6 +150,7 @@ qwen4-910a/
 │   ├── test_graph_decode_tiny.py / test_spec_graph_tiny.py  # 图捕获 parity 测试
 │   ├── test_fa_qsa_tiny.py   # 真实 QSA 头布局的 FA 图 vs eager parity
 │   ├── test_fa910a_kernel.py # masked TBE FA 内核数值自检
+│   ├── test_fused_gdn_recurrent.py # 融合 GDN 递推内核对拍与 RI replay 测试
 │   └── ...（其他探针/基准脚本）
 ├── tests/
 │   ├── test_core.py          # CPU 参考实现与原模型对拍
@@ -159,6 +172,7 @@ qwen4-910a/
 | int8 路由专家 | W8A16 权重存储 + `w8a8` 激活量化模拟 | ✅ 已实现并实测 |
 | MTP 投机解码 + 手工图捕获 | k=1 默认开启；target/draft 固定 T 图；k=2 已实测 | ✅ 已实现并实测（距 100 tok/s 目标仍有差距） |
 | TBE/TIK masked FlashAttention | target QSA 图内集成；H=2/4 kernel + C launcher；`QWEN4_FA910A=0` 可关 | ✅ 已实现并实测（target 35.1→33.0 ms） |
+| AscendC 融合 GDN 递推 | target GDN 图内集成；30 层；`QWEN4_FUSED_GDN=0` 可回退 | ✅ 已实现并实测（target 32.0→30.3 ms） |
 | `docs/implementation.md` | 实测性能/精度/限制/复现命令 | ✅ 已发布 |
 | `patches/README.md` | 补丁说明 | ✅ 已更新 |
 | 910A 镜像说明 | 参考 `docker/Dockerfile` + 构建/校验/运行时说明 | 📄 已提供（镜像本身未在本会话构建/推送） |

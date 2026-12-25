@@ -66,6 +66,7 @@ def install(site_packages: Path | None = None, dry_run: bool = False) -> None:
         "graph_decode.py",
         "graph_decode_spec.py",
         "fa910a.py",
+        "fused_gdn.py",
         "sampling_fallback.py",
     ):
         shutil.copy2(src / name, dst / name)
@@ -76,6 +77,15 @@ def install(site_packages: Path | None = None, dry_run: bool = False) -> None:
         shutil.copytree(
             fa_src,
             fa_dst,
+            ignore=shutil.ignore_patterns("__pycache__", "_build_*"),
+        )
+    fused_src = src / "fused"
+    fused_dst = dst / "fused"
+    if fused_src.is_dir():
+        shutil.rmtree(fused_dst, ignore_errors=True)
+        shutil.copytree(
+            fused_src,
+            fused_dst,
             ignore=shutil.ignore_patterns("__pycache__", "_build_*"),
         )
     # Drop stale bytecode so Python picks up the copied sources.
