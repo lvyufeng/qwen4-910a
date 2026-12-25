@@ -62,6 +62,10 @@ class _GraphBase:
         self._sync_each_chunk = os.environ.get(
             "QWEN4_GRAPH_SYNC_EACH_CHUNK", "1"
         ) not in ("0", "false", "False")
+        self._profile_chunks = os.environ.get(
+            "QWEN4_GRAPH_PROFILE_CHUNKS", "0"
+        ) not in ("0", "false", "False")
+        self._profile_calls = 0
 
     def _build_chunk(self, name: str, fn: Any) -> KeepOutputs:
         acl = self._acl
@@ -104,7 +108,9 @@ class _GraphBase:
 
     def _execute_chunks(self) -> None:
         acl = self._acl
+        chunk_times: list[tuple[str, float]] = []
         for idx, ri in enumerate(self._ris):
+            tc = time.perf_counter()
             rc = acl.execute_async(ri, self._exec_stream_raw)
             if rc != 0:
                 raise RuntimeError(f"aclmdlRIExecuteAsync chunk{idx} failed: {rc}")
@@ -112,11 +118,29 @@ class _GraphBase:
                 rc = acl.sync_stream(self._exec_stream_raw)
                 if rc != 0:
                     raise RuntimeError(f"aclrtSynchronizeStream chunk{idx} failed: {rc}")
+            if self._profile_chunks:
+                chunk_times.append(
+                    (self._chunk_names[idx], (time.perf_counter() - tc) * 1e3)
+                )
         if not self._sync_each_chunk:
             rc = acl.sync_stream(self._exec_stream_raw)
             if rc != 0:
                 raise RuntimeError(f"aclrtSynchronizeStream failed: {rc}")
         torch.npu.synchronize()
+        self._profile_calls += 1
+        if self._profile_chunks:
+            rank = getattr(getattr(self, "tp", None), "rank", 0)
+            if rank == 0 and (
+                self._profile_calls <= 3
+                or os.path.exists("/tmp/qwen4_profile_on")
+            ):
+                parts = " ".join(f"{n}={ms:.2f}" for n, ms in chunk_times)
+                total = sum(ms for _, ms in chunk_times)
+                print(
+                    f"[qwen4-chunk-prof] {type(self).__name__} "
+                    f"call={self._profile_calls} total={total:.2f}ms {parts}",
+                    flush=True,
+                )
 
     def _close_graph(self) -> None:
         for ri in self._ris:
@@ -731,6 +755,13 @@ class SpecTargetGraphRunner(_GraphBase):
 
     def _capture(self) -> None:
         t0 = time.perf_counter()
+        ar_calls = [0]
+        self._orig_capture_ar = self.tp._all_reduce_fn
+        if self._orig_capture_ar is not None:
+            def _counting_ar(x):
+                ar_calls[0] += 1
+                return self._orig_capture_ar(x)
+            self.tp._all_reduce_fn = _counting_ar
         layers = self.text.layers
         n_layers = len(layers)
         per_chunk = max(1, min(self._layers_per_chunk, n_layers))
@@ -773,14 +804,27 @@ class SpecTargetGraphRunner(_GraphBase):
             self._out_multi.copy_(multi)
 
         self._build_chunk("final_mixer", build_final)
+        if self._orig_capture_ar is not None:
+            self.tp._all_reduce_fn = self._orig_capture_ar
         self._captured = True
         if self._replay_count <= 3:
             total_ops = sum(len(m.names) for m in self._last_modes)
             print(
                 f"[qwen4-spec-graph] target T={T} captured {len(self._ris)} chunks "
-                f"in {(time.perf_counter() - t0) * 1e3:.1f}ms ops={total_ops}",
+                f"in {(time.perf_counter() - t0) * 1e3:.1f}ms ops={total_ops} "
+                f"allreduces={ar_calls[0]}",
                 flush=True,
             )
+            if self._profile_chunks and getattr(self.tp, "rank", 0) == 0:
+                from collections import Counter
+                agg: Counter[str] = Counter()
+                for mode in self._last_modes:
+                    agg.update(mode.names)
+                print(
+                    "[qwen4-op-hist] "
+                    + " ".join(f"{name}x{n}" for name, n in agg.most_common(40)),
+                    flush=True,
+                )
 
     def replay(
         self,

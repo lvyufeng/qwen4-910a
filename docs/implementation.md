@@ -258,6 +258,7 @@ fast path：
   | `QWEN4_DRAFT_GRAPH` | `1` | `0` 关闭 draft 固定 T 图 |
   | `QWEN4_MTP_DEBUG` | `0` | 打开 MTP 调试打印（会显著拖慢） |
   | `QWEN4_GRAPH_SYNC_EACH_CHUNK` | `1` | 每 chunk 同步一次；关闭可减少同步开销但需验证 |
+  | `QWEN4_GRAPH_PROFILE_CHUNKS` | `0` | 诊断：捕获时打印 op 直方图/all-reduce 计数，replay 时打印逐 chunk 用时（会拖慢） |
   | `QWEN4_FA910A` | `1` | `0` 关闭 target QSA 的 TBE/TIK flash attention，回退纯 torch attention |
 
 #### 3.6.2 真机性能（TP8，FP16，greedy，单请求）
