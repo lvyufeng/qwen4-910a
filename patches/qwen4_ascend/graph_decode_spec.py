@@ -796,7 +796,10 @@ class SpecTargetGraphRunner(_GraphBase):
         if os.environ.get("QWEN4_FUSED_MOE", "1") in ("", "0", "false", "False"):
             return
         fg = _fused_gdn.FusedGdn.get()
-        if fg is None or not getattr(fg, "has_moe", False):
+        if fg is None or not (
+            getattr(fg, "has_moe", False)
+            or getattr(fg, "has_int8_moe", False)
+        ):
             return
         T = self.T
         H = int(self.hidden_size)
@@ -812,6 +815,124 @@ class SpecTargetGraphRunner(_GraphBase):
             moe = layer.mlp
             try:
                 if moe.experts.int8:
+                    if not (
+                        getattr(fg, "has_int8_moe", False)
+                        and getattr(moe.experts, "int8_act", False)
+                    ):
+                        continue
+                    K = int(moe.top_k)
+                    I = int(moe.local_intermediate)
+                    E = int(moe.num_experts)
+                    H = int(moe.hidden_size)
+                    if (
+                        E > 256
+                        or I % 32 != 0
+                        or H % 256 != 0
+                        or K <= 0
+                        or T * K <= 0
+                    ):
+                        continue
+                    G_gu = I // 16
+                    PG = (
+                        G_gu // 2
+                        if G_gu >= 8 and G_gu % 2 == 0
+                        else max(1, G_gu)
+                    )
+                    if G_gu % PG != 0:
+                        continue
+                    KBH = H // 32
+                    KBI = I // 32
+                    G_dn = H // 256
+                    from .int8_moe import pack_experts_inplace
+
+                    if not getattr(moe.experts, "int8_packed", False):
+                        gu = moe.experts.gate_up_proj
+                        dn = moe.experts.down_proj
+                        gs = moe.experts.gate_up_scale
+                        ds = moe.experts.down_scale
+                        if (
+                            gu.dtype != torch.int8
+                            or dn.dtype != torch.int8
+                            or gs.dtype != torch.float16
+                            or ds.dtype != torch.float16
+                            or gu.shape != (E, 2 * I, H)
+                            or dn.shape != (E, H, I)
+                            or gs.shape != (E, 2 * I)
+                            or ds.shape != (E, H)
+                        ):
+                            continue
+                        del gu, dn, gs, ds
+                    if not pack_experts_inplace(moe.experts):
+                        continue
+                    packed_gu = moe.experts.gate_up_packed
+                    packed_gs = moe.experts.gate_up_scale_packed
+                    packed_dn = moe.experts.down_packed
+                    ds = moe.experts.down_scale
+                    slots = fg.alloc_slots(4)
+                    self._fused_moe_meta[i] = {
+                        "int8": True,
+                        "slots": slots,
+                        "gate_up": packed_gu,
+                        "gate_up_scale": packed_gs,
+                        "down": packed_dn,
+                        "down_scale": ds,
+                        "act": torch.zeros(
+                            T * K,
+                            I,
+                            dtype=torch.float16,
+                            device=self.device,
+                        ),
+                        "out": torch.zeros(
+                            T, H, dtype=torch.float16, device=self.device
+                        ),
+                        "az_x": torch.zeros(
+                            T,
+                            KBH,
+                            16,
+                            32,
+                            dtype=torch.int8,
+                            device=self.device,
+                        ),
+                        "scale_x": torch.zeros(
+                            T, 8, dtype=torch.float32, device=self.device
+                        ),
+                        "az_a": torch.zeros(
+                            T * K,
+                            KBI,
+                            16,
+                            32,
+                            dtype=torch.int8,
+                            device=self.device,
+                        ),
+                        "scale_a": torch.zeros(
+                            T * K,
+                            8,
+                            dtype=torch.float32,
+                            device=self.device,
+                        ),
+                        "blocks_prep_x": T,
+                        "blocks_prep_a": T * K,
+                        "blocks_gu": T * K * (G_gu // PG),
+                        "blocks_dn": T * G_dn,
+                        "params_prep_x": torch.tensor(
+                            [T, H], dtype=torch.int32, device=self.device
+                        ),
+                        "params_prep_a": torch.tensor(
+                            [T * K, I],
+                            dtype=torch.int32,
+                            device=self.device,
+                        ),
+                        "params_gu": torch.tensor(
+                            [T, K, I, H, G_gu, PG],
+                            dtype=torch.int32,
+                            device=self.device,
+                        ),
+                        "params_dn": torch.tensor(
+                            [T, K, I, H, 0],
+                            dtype=torch.int32,
+                            device=self.device,
+                        ),
+                    }
                     continue
                 K = int(moe.top_k)
                 I = int(moe.local_intermediate)
@@ -864,8 +985,9 @@ class SpecTargetGraphRunner(_GraphBase):
         if self._fused_moe_meta:
             self._fused_moe = fg
             st = self._fused_moe_meta[min(self._fused_moe_meta)]
+            kind = "int8" if st.get("int8") else "fp16"
             print(
-                f"[qwen4-fused-moe] target T={T} "
+                f"[qwen4-fused-moe] target T={T} kind={kind} "
                 f"layers={sorted(self._fused_moe_meta)} "
                 f"blocks_gu={st['blocks_gu']} "
                 f"blocks_dn={st['blocks_dn']}",
@@ -912,27 +1034,75 @@ class SpecTargetGraphRunner(_GraphBase):
         self._fused_moe_buffers.append(topk_w_flat)
         stream_ptr = int(getattr(self, "_capture_stream_raw", 0) or 0)
         _fused_gdn.flush_task_queue(self.device)
-        self._fused_moe.launch_moe_gate_up(
-            int(meta["slots"][0]),
-            int(meta["blocks_gu"]),
-            int(x.data_ptr()),
-            int(ids_i32.data_ptr()),
-            int(meta["gate_up"].data_ptr()),
-            int(meta["act"].data_ptr()),
-            int(meta["params_gu"].data_ptr()),
-            stream_ptr,
-        )
-        self._fused_moe.launch_moe_down(
-            int(meta["slots"][1]),
-            int(meta["blocks_dn"]),
-            int(meta["act"].data_ptr()),
-            int(meta["down"].data_ptr()),
-            int(ids_i32.data_ptr()),
-            int(topk_w_flat.data_ptr()),
-            int(meta["out"].data_ptr()),
-            int(meta["params_dn"].data_ptr()),
-            stream_ptr,
-        )
+        if meta.get("int8"):
+            prep_x_slot, gu_slot, prep_a_slot, dn_slot = (
+                int(s) for s in meta["slots"]
+            )
+            self._fused_moe.launch_int8_prep(
+                prep_x_slot,
+                int(meta["blocks_prep_x"]),
+                int(x.data_ptr()),
+                int(meta["az_x"].data_ptr()),
+                int(meta["scale_x"].data_ptr()),
+                int(meta["params_prep_x"].data_ptr()),
+                stream_ptr,
+            )
+            self._fused_moe.launch_moe_int8_gate_up(
+                gu_slot,
+                int(meta["blocks_gu"]),
+                int(meta["az_x"].data_ptr()),
+                int(meta["scale_x"].data_ptr()),
+                int(ids_i32.data_ptr()),
+                int(meta["gate_up"].data_ptr()),
+                int(meta["gate_up_scale"].data_ptr()),
+                int(meta["act"].data_ptr()),
+                int(meta["params_gu"].data_ptr()),
+                stream_ptr,
+            )
+            self._fused_moe.launch_int8_prep(
+                prep_a_slot,
+                int(meta["blocks_prep_a"]),
+                int(meta["act"].data_ptr()),
+                int(meta["az_a"].data_ptr()),
+                int(meta["scale_a"].data_ptr()),
+                int(meta["params_prep_a"].data_ptr()),
+                stream_ptr,
+            )
+            self._fused_moe.launch_moe_int8_down(
+                dn_slot,
+                int(meta["blocks_dn"]),
+                int(meta["az_a"].data_ptr()),
+                int(meta["scale_a"].data_ptr()),
+                int(ids_i32.data_ptr()),
+                int(topk_w_flat.data_ptr()),
+                int(meta["down"].data_ptr()),
+                int(meta["down_scale"].data_ptr()),
+                int(meta["out"].data_ptr()),
+                int(meta["params_dn"].data_ptr()),
+                stream_ptr,
+            )
+        else:
+            self._fused_moe.launch_moe_gate_up(
+                int(meta["slots"][0]),
+                int(meta["blocks_gu"]),
+                int(x.data_ptr()),
+                int(ids_i32.data_ptr()),
+                int(meta["gate_up"].data_ptr()),
+                int(meta["act"].data_ptr()),
+                int(meta["params_gu"].data_ptr()),
+                stream_ptr,
+            )
+            self._fused_moe.launch_moe_down(
+                int(meta["slots"][1]),
+                int(meta["blocks_dn"]),
+                int(meta["act"].data_ptr()),
+                int(meta["down"].data_ptr()),
+                int(ids_i32.data_ptr()),
+                int(topk_w_flat.data_ptr()),
+                int(meta["out"].data_ptr()),
+                int(meta["params_dn"].data_ptr()),
+                stream_ptr,
+            )
         acc = meta["out"]
         if moe.shared_expert is not None:
             sg = torch.sigmoid(sg_logit)

@@ -1011,6 +1011,7 @@ class Experts(nn.Module):
         mode = os.environ.get("QWEN4_910A_EXPERTS_INT8", "0").strip().lower()
         self.int8 = mode not in ("", "0", "false", "no", "off")
         self.int8_act = mode in ("w8a8", "act", "w8a8_act")
+        self.int8_packed = False
         expert_dtype = torch.int8 if self.int8 else dtype
         self.gate_up_proj = nn.Parameter(
             torch.empty(
@@ -1194,55 +1195,69 @@ class Qwen4MoE(nn.Module):
 
             if pa:
                 t_experts = time.perf_counter()
-            # Batched expert selection: gather all top_k experts for every
-            # token at once and run two batched matmuls instead of a Python
-            # loop over top_k slots (the per-op launch overhead was the main
-            # decode bottleneck on 910A).
-            e_flat = topk_idx.reshape(-1)  # [tc * top_k]
-            x_exp = xc.unsqueeze(1).expand(tc, top_k, self.hidden_size)
-            x_exp = x_exp.reshape(tc * top_k, self.hidden_size)
-            if self.experts.int8:
-                gu_w8 = torch.index_select(
-                    self.experts.gate_up_proj, 0, e_flat
-                )
-                gu_s = torch.index_select(
-                    self.experts.gate_up_scale, 0, e_flat
-                )
-                gu_w = gu_w8.to(x.dtype) * gu_s.unsqueeze(-1)
-                x_in = (
-                    _quantize_activation_fp16(x_exp, x.dtype)
-                    if self.experts.int8_act
-                    else x_exp
+            if getattr(self.experts, "int8_packed", False):
+                from .int8_moe import run_int8_moe_eager
+
+                acc = run_int8_moe_eager(
+                    self.experts,
+                    xc,
+                    topk_idx.reshape(-1),
+                    topk_w.reshape(-1),
+                    self.top_k,
+                    self.local_intermediate,
+                    self.hidden_size,
+                    self.num_experts,
                 )
             else:
-                gu_w = torch.index_select(
-                    self.experts.gate_up_proj, 0, e_flat
-                )  # [tc*K, 2I, H]
-                x_in = x_exp
-            gu = torch.bmm(gu_w, x_in.unsqueeze(-1)).squeeze(-1)
-            g, u = gu.chunk(2, dim=-1)
-            act = F.silu(g) * u
-            if self.experts.int8:
-                down_w8 = torch.index_select(
-                    self.experts.down_proj, 0, e_flat
-                )
-                down_s = torch.index_select(
-                    self.experts.down_scale, 0, e_flat
-                )
-                down_w = down_w8.to(x.dtype) * down_s.unsqueeze(-1)
-                act_in = (
-                    _quantize_activation_fp16(act, x.dtype)
-                    if self.experts.int8_act
-                    else act
-                )
-            else:
-                down_w = torch.index_select(
-                    self.experts.down_proj, 0, e_flat
-                )  # [tc*K, H, I]
-                act_in = act
-            o = torch.bmm(down_w, act_in.unsqueeze(-1)).squeeze(-1)
-            o = o.view(tc, top_k, self.hidden_size)
-            acc = (o * topk_w.unsqueeze(-1)).sum(dim=1)
+                # Batched expert selection: gather all top_k experts for every
+                # token at once and run two batched matmuls instead of a Python
+                # loop over top_k slots (the per-op launch overhead was the main
+                # decode bottleneck on 910A).
+                e_flat = topk_idx.reshape(-1)  # [tc * top_k]
+                x_exp = xc.unsqueeze(1).expand(tc, top_k, self.hidden_size)
+                x_exp = x_exp.reshape(tc * top_k, self.hidden_size)
+                if self.experts.int8:
+                    gu_w8 = torch.index_select(
+                        self.experts.gate_up_proj, 0, e_flat
+                    )
+                    gu_s = torch.index_select(
+                        self.experts.gate_up_scale, 0, e_flat
+                    )
+                    gu_w = gu_w8.to(x.dtype) * gu_s.unsqueeze(-1)
+                    x_in = (
+                        _quantize_activation_fp16(x_exp, x.dtype)
+                        if self.experts.int8_act
+                        else x_exp
+                    )
+                else:
+                    gu_w = torch.index_select(
+                        self.experts.gate_up_proj, 0, e_flat
+                    )  # [tc*K, 2I, H]
+                    x_in = x_exp
+                gu = torch.bmm(gu_w, x_in.unsqueeze(-1)).squeeze(-1)
+                g, u = gu.chunk(2, dim=-1)
+                act = F.silu(g) * u
+                if self.experts.int8:
+                    down_w8 = torch.index_select(
+                        self.experts.down_proj, 0, e_flat
+                    )
+                    down_s = torch.index_select(
+                        self.experts.down_scale, 0, e_flat
+                    )
+                    down_w = down_w8.to(x.dtype) * down_s.unsqueeze(-1)
+                    act_in = (
+                        _quantize_activation_fp16(act, x.dtype)
+                        if self.experts.int8_act
+                        else act
+                    )
+                else:
+                    down_w = torch.index_select(
+                        self.experts.down_proj, 0, e_flat
+                    )  # [tc*K, H, I]
+                    act_in = act
+                o = torch.bmm(down_w, act_in.unsqueeze(-1)).squeeze(-1)
+                o = o.view(tc, top_k, self.hidden_size)
+                acc = (o * topk_w.unsqueeze(-1)).sum(dim=1)
             if pa:
                 _prof_add("moe_experts", time.perf_counter() - t_experts)
 
@@ -2047,6 +2062,10 @@ class Qwen4ForCausalLM(nn.Module):
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        from .int8_lm_head import lm_head_available, run_int8_lm_head
+
+        if lm_head_available():
+            return run_int8_lm_head(self.lm_head, hidden_states)
         return F.linear(hidden_states, self.lm_head.weight).float()
 
     # ---- full checkpoint loading (used for tests and by the vLLM wrapper) ----

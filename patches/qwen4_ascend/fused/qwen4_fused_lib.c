@@ -15,7 +15,7 @@
 
 static int g_inited = 0;
 
-#define FUSED_MAX 32
+#define FUSED_MAX 128
 static struct {
     void *hdl;
     char *name;
@@ -98,6 +98,51 @@ typedef struct {
 } moe_down_args_t;
 static moe_down_args_t g_moe_down_args[FUSED_SLOT_MAX];
 static rtArgsEx_t g_moe_down_rt_args[FUSED_SLOT_MAX];
+
+typedef struct {
+    void *x;
+    void *az;
+    void *scale;
+    void *params;
+} int8_prep_args_t;
+static int8_prep_args_t g_int8_prep_args[FUSED_SLOT_MAX];
+static rtArgsEx_t g_int8_prep_rt_args[FUSED_SLOT_MAX];
+
+typedef struct {
+    void *az;
+    void *scale_x;
+    void *ids;
+    void *w;
+    void *wscale;
+    void *act;
+    void *params;
+} moe_int8_gate_up_args_t;
+static moe_int8_gate_up_args_t g_moe_int8_gu_args[FUSED_SLOT_MAX];
+static rtArgsEx_t g_moe_int8_gu_rt_args[FUSED_SLOT_MAX];
+
+typedef struct {
+    void *az;
+    void *scale_a;
+    void *ids;
+    void *topk;
+    void *w;
+    void *wscale;
+    void *out;
+    void *params;
+} moe_int8_down_args_t;
+static moe_int8_down_args_t g_moe_int8_dn_args[FUSED_SLOT_MAX];
+static rtArgsEx_t g_moe_int8_dn_rt_args[FUSED_SLOT_MAX];
+
+typedef struct {
+    void *az;
+    void *scale_x;
+    void *w;
+    void *wscale;
+    void *out;
+    void *params;
+} int8_lm_head_args_t;
+static int8_lm_head_args_t g_int8_lmh_args[FUSED_SLOT_MAX];
+static rtArgsEx_t g_int8_lmh_rt_args[FUSED_SLOT_MAX];
 
 int qwen4_fused_init(int force) {
     if (g_inited) return 0;
@@ -307,6 +352,102 @@ int qwen4_moe_down_launch(
     a_args->out = out;
     a_args->params = params;
     rtArgsEx_t *ai = &g_moe_down_rt_args[slot];
+    memset(ai, 0, sizeof(*ai));
+    ai->args = (void *)a_args;
+    ai->argsSize = (uint32_t)sizeof(*a_args);
+    ai->isNoNeedH2DCopy = 0;
+    return (int)rtKernelLaunchWithFlagV2(
+        (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);
+}
+
+int qwen4_int8_prep_launch(
+    void *hdl, const char *kernel_name, uint32_t num_blocks, int slot,
+    void *x, void *az, void *scale, void *params, void *stream) {
+    (void)kernel_name;
+    if (!hdl || slot < 0 || slot >= FUSED_SLOT_MAX) return -1;
+    const char *stub = find_stub(hdl);
+    if (!stub) return -1;
+    int8_prep_args_t *a_args = &g_int8_prep_args[slot];
+    a_args->x = x;
+    a_args->az = az;
+    a_args->scale = scale;
+    a_args->params = params;
+    rtArgsEx_t *ai = &g_int8_prep_rt_args[slot];
+    memset(ai, 0, sizeof(*ai));
+    ai->args = (void *)a_args;
+    ai->argsSize = (uint32_t)sizeof(*a_args);
+    ai->isNoNeedH2DCopy = 0;
+    return (int)rtKernelLaunchWithFlagV2(
+        (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);
+}
+
+int qwen4_moe_int8_gate_up_launch(
+    void *hdl, const char *kernel_name, uint32_t num_blocks, int slot,
+    void *az, void *scale_x, void *ids, void *w, void *wscale, void *act,
+    void *params, void *stream) {
+    (void)kernel_name;
+    if (!hdl || slot < 0 || slot >= FUSED_SLOT_MAX) return -1;
+    const char *stub = find_stub(hdl);
+    if (!stub) return -1;
+    moe_int8_gate_up_args_t *a_args = &g_moe_int8_gu_args[slot];
+    a_args->az = az;
+    a_args->scale_x = scale_x;
+    a_args->ids = ids;
+    a_args->w = w;
+    a_args->wscale = wscale;
+    a_args->act = act;
+    a_args->params = params;
+    rtArgsEx_t *ai = &g_moe_int8_gu_rt_args[slot];
+    memset(ai, 0, sizeof(*ai));
+    ai->args = (void *)a_args;
+    ai->argsSize = (uint32_t)sizeof(*a_args);
+    ai->isNoNeedH2DCopy = 0;
+    return (int)rtKernelLaunchWithFlagV2(
+        (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);
+}
+
+int qwen4_moe_int8_down_launch(
+    void *hdl, const char *kernel_name, uint32_t num_blocks, int slot,
+    void *az, void *scale_a, void *ids, void *topk, void *w, void *wscale,
+    void *out, void *params, void *stream) {
+    (void)kernel_name;
+    if (!hdl || slot < 0 || slot >= FUSED_SLOT_MAX) return -1;
+    const char *stub = find_stub(hdl);
+    if (!stub) return -1;
+    moe_int8_down_args_t *a_args = &g_moe_int8_dn_args[slot];
+    a_args->az = az;
+    a_args->scale_a = scale_a;
+    a_args->ids = ids;
+    a_args->topk = topk;
+    a_args->w = w;
+    a_args->wscale = wscale;
+    a_args->out = out;
+    a_args->params = params;
+    rtArgsEx_t *ai = &g_moe_int8_dn_rt_args[slot];
+    memset(ai, 0, sizeof(*ai));
+    ai->args = (void *)a_args;
+    ai->argsSize = (uint32_t)sizeof(*a_args);
+    ai->isNoNeedH2DCopy = 0;
+    return (int)rtKernelLaunchWithFlagV2(
+        (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);
+}
+
+int qwen4_int8_lm_head_launch(
+    void *hdl, const char *kernel_name, uint32_t num_blocks, int slot,
+    void *az, void *scale_x, void *w, void *wscale, void *out, void *params,
+    void *stream) {
+    (void)kernel_name;
+    if (!hdl || slot < 0 || slot >= FUSED_SLOT_MAX) return -1;
+    const char *stub = find_stub(hdl);
+    if (!stub) return -1;
+    int8_lm_head_args_t *a_args = &g_int8_lmh_args[slot];
+    a_args->az = az;
+    a_args->scale_x = scale_x;
+    a_args->w = w;
+    a_args->wscale = wscale;
+    a_args->out = out;
+    a_args->params = params;
+    rtArgsEx_t *ai = &g_int8_lmh_rt_args[slot];
     memset(ai, 0, sizeof(*ai));
     ai->args = (void *)a_args;
     ai->argsSize = (uint32_t)sizeof(*a_args);

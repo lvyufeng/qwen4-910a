@@ -31,6 +31,11 @@ HC_COMBINE_KERNEL = "qwen4_hc_combine_norm"
 HC_GATE_KERNEL = "qwen4_hc_gate_mean"
 MOE_GATE_UP_KERNEL = "qwen4_moe_gate_up"
 MOE_DOWN_KERNEL = "qwen4_moe_down"
+INT8_PREP_KERNEL = "qwen4_int8_prep"
+INT8_MOE_GATE_UP_KERNEL = "qwen4_moe_int8_gate_up"
+INT8_MOE_DOWN_KERNEL = "qwen4_moe_int8_down"
+INT8_PREP_M_KERNEL = "qwen4_int8_prep_m"
+INT8_LM_HEAD_KERNEL = "qwen4_int8_lm_head"
 FUSED_SLOT_MAX = 511
 
 
@@ -112,6 +117,34 @@ class FusedGdn:
             ctypes.c_int,
         ] + [ctypes.c_void_p] * 6 + [ctypes.c_void_p]
         self._lib.qwen4_moe_down_launch.restype = ctypes.c_int
+        self._lib.qwen4_int8_prep_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ] + [ctypes.c_void_p] * 4 + [ctypes.c_void_p]
+        self._lib.qwen4_int8_prep_launch.restype = ctypes.c_int
+        self._lib.qwen4_moe_int8_gate_up_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ] + [ctypes.c_void_p] * 7 + [ctypes.c_void_p]
+        self._lib.qwen4_moe_int8_gate_up_launch.restype = ctypes.c_int
+        self._lib.qwen4_moe_int8_down_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ] + [ctypes.c_void_p] * 8 + [ctypes.c_void_p]
+        self._lib.qwen4_moe_int8_down_launch.restype = ctypes.c_int
+        self._lib.qwen4_int8_lm_head_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ] + [ctypes.c_void_p] * 6 + [ctypes.c_void_p]
+        self._lib.qwen4_int8_lm_head_launch.restype = ctypes.c_int
         rc = self._lib.qwen4_fused_init(0)
         if rc != 0:
             raise FusedGdnUnavailable(f"qwen4_fused_init failed: {rc}")
@@ -168,6 +201,51 @@ class FusedGdn:
             if h:
                 self._moe_down_hdl = h
 
+        self._int8_prep_hdl = None
+        self._int8_prep_name = INT8_PREP_KERNEL.encode()
+        self._moe_int8_gu_hdl = None
+        self._moe_int8_gu_name = INT8_MOE_GATE_UP_KERNEL.encode()
+        self._moe_int8_dn_hdl = None
+        self._moe_int8_dn_name = INT8_MOE_DOWN_KERNEL.encode()
+        self._int8_prep_m_hdl = None
+        self._int8_prep_m_name = INT8_PREP_M_KERNEL.encode()
+        self._int8_lm_head_hdl = None
+        self._int8_lm_head_name = INT8_LM_HEAD_KERNEL.encode()
+        for attr_h, attr_n, fname, kernel_name in (
+            ("_int8_prep_hdl", "_int8_prep_name", INT8_PREP_KERNEL, INT8_PREP_KERNEL),
+            (
+                "_moe_int8_gu_hdl",
+                "_moe_int8_gu_name",
+                INT8_MOE_GATE_UP_KERNEL,
+                INT8_MOE_GATE_UP_KERNEL,
+            ),
+            (
+                "_moe_int8_dn_hdl",
+                "_moe_int8_dn_name",
+                INT8_MOE_DOWN_KERNEL,
+                INT8_MOE_DOWN_KERNEL,
+            ),
+            (
+                "_int8_prep_m_hdl",
+                "_int8_prep_m_name",
+                INT8_PREP_M_KERNEL,
+                INT8_PREP_M_KERNEL,
+            ),
+            (
+                "_int8_lm_head_hdl",
+                "_int8_lm_head_name",
+                INT8_LM_HEAD_KERNEL,
+                INT8_LM_HEAD_KERNEL,
+            ),
+        ):
+            obj_path = os.path.join(FUSED_KERNEL_DIR, fname + ".o")
+            if os.path.exists(obj_path):
+                h = self._lib.qwen4_fused_register(
+                    obj_path.encode(), kernel_name.encode()
+                )
+                if h:
+                    setattr(self, attr_h, h)
+
     @property
     def has_front(self) -> bool:
         return self._front_hdl is not None
@@ -181,6 +259,21 @@ class FusedGdn:
     @property
     def has_moe(self) -> bool:
         return self._moe_gu_hdl is not None and self._moe_down_hdl is not None
+
+    @property
+    def has_int8_moe(self) -> bool:
+        return (
+            self._int8_prep_hdl is not None
+            and self._moe_int8_gu_hdl is not None
+            and self._moe_int8_dn_hdl is not None
+        )
+
+    @property
+    def has_int8_lm_head(self) -> bool:
+        return (
+            self._int8_prep_m_hdl is not None
+            and self._int8_lm_head_hdl is not None
+        )
 
     def alloc_slots(self, count: int) -> list[int]:
         start = self._next_slot
@@ -400,6 +493,169 @@ class FusedGdn:
         if rc != 0:
             raise RuntimeError(
                 f"qwen4_moe_down_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+    def launch_int8_prep(
+        self,
+        slot: int,
+        blocks: int,
+        x_ptr: int,
+        az_ptr: int,
+        scale_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._int8_prep_hdl is None:
+            raise RuntimeError("qwen4_int8_prep kernel is not loaded")
+        rc = self._lib.qwen4_int8_prep_launch(
+            ctypes.c_void_p(self._int8_prep_hdl),
+            self._int8_prep_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(x_ptr),
+            ctypes.c_void_p(az_ptr),
+            ctypes.c_void_p(scale_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_int8_prep_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+    def launch_moe_int8_gate_up(
+        self,
+        slot: int,
+        blocks: int,
+        az_ptr: int,
+        scale_x_ptr: int,
+        ids_ptr: int,
+        w_ptr: int,
+        wscale_ptr: int,
+        act_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._moe_int8_gu_hdl is None:
+            raise RuntimeError("qwen4_moe_int8_gate_up kernel is not loaded")
+        rc = self._lib.qwen4_moe_int8_gate_up_launch(
+            ctypes.c_void_p(self._moe_int8_gu_hdl),
+            self._moe_int8_gu_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(az_ptr),
+            ctypes.c_void_p(scale_x_ptr),
+            ctypes.c_void_p(ids_ptr),
+            ctypes.c_void_p(w_ptr),
+            ctypes.c_void_p(wscale_ptr),
+            ctypes.c_void_p(act_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_moe_int8_gate_up_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+    def launch_moe_int8_down(
+        self,
+        slot: int,
+        blocks: int,
+        az_ptr: int,
+        scale_a_ptr: int,
+        ids_ptr: int,
+        topk_ptr: int,
+        w_ptr: int,
+        wscale_ptr: int,
+        out_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._moe_int8_dn_hdl is None:
+            raise RuntimeError("qwen4_moe_int8_down kernel is not loaded")
+        rc = self._lib.qwen4_moe_int8_down_launch(
+            ctypes.c_void_p(self._moe_int8_dn_hdl),
+            self._moe_int8_dn_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(az_ptr),
+            ctypes.c_void_p(scale_a_ptr),
+            ctypes.c_void_p(ids_ptr),
+            ctypes.c_void_p(topk_ptr),
+            ctypes.c_void_p(w_ptr),
+            ctypes.c_void_p(wscale_ptr),
+            ctypes.c_void_p(out_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_moe_int8_down_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+    def launch_int8_prep_m(
+        self,
+        slot: int,
+        blocks: int,
+        x_ptr: int,
+        az_ptr: int,
+        scale_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._int8_prep_m_hdl is None:
+            raise RuntimeError("qwen4_int8_prep_m kernel is not loaded")
+        rc = self._lib.qwen4_int8_prep_launch(
+            ctypes.c_void_p(self._int8_prep_m_hdl),
+            self._int8_prep_m_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(x_ptr),
+            ctypes.c_void_p(az_ptr),
+            ctypes.c_void_p(scale_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_int8_prep_m_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+    def launch_int8_lm_head(
+        self,
+        slot: int,
+        blocks: int,
+        az_ptr: int,
+        scale_x_ptr: int,
+        w_ptr: int,
+        wscale_ptr: int,
+        out_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._int8_lm_head_hdl is None:
+            raise RuntimeError("qwen4_int8_lm_head kernel is not loaded")
+        rc = self._lib.qwen4_int8_lm_head_launch(
+            ctypes.c_void_p(self._int8_lm_head_hdl),
+            self._int8_lm_head_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(az_ptr),
+            ctypes.c_void_p(scale_x_ptr),
+            ctypes.c_void_p(w_ptr),
+            ctypes.c_void_p(wscale_ptr),
+            ctypes.c_void_p(out_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_int8_lm_head_launch(slot={slot}, blocks={blocks}) "
                 f"failed: {rc}"
             )
 

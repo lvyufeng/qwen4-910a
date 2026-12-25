@@ -4,7 +4,7 @@
 **Qwen4-35B-A3B** 的 vLLM-Ascend 0.30 回移、纯 torch/torch_npu 模型核心、
 采样 fallback、int8 路由专家与部署脚本。
 
-> **状态：已跑通并完成真机实测（2026-12-24，MTP/图捕获、TBE FA、AscendC 融合 GDN/HC/MoE 更新于 2026-12-25）。**
+> **状态：已跑通并完成真机实测（2026-12-24，MTP/图捕获、TBE FA、AscendC 融合 GDN/HC/MoE、真 int8 MMAD.s8 MoE + LM head 更新于 2026-12-25）。**
 > FP16 TP8、FP16 TP4×2、int8 路由专家 TP4×2、MTP 投机解码 + 手工
 > `aclmdlRI` 图捕获、TBE/TIK masked flash attention、AscendC 融合 GDN、HC 与 MoE
 > 递推 kernel 均已在真机验证；
@@ -62,6 +62,16 @@
   32.0 ms 累计 -22%）。32 token 端到端非流式 25.0–27.2 tok/s，
   流式 decode 段 37.9–38.3 tok/s（平均约 38.1）。`QWEN4_FUSED_MOE=0`
   可关闭。
+- **真 int8 计算（2026-12-25）**：绕过 910A 上不可用的 ACLNN int8 matmul，
+  直接用 CCE 调用 dav-c100 的 `MMAD.s8` 实现 int8 MoE 路由专家
+  （prep + gate_up + down）与 int8 LM head（prep_m + GEMM）。TP4 实测
+  target 图 **27.2→23.22 ms**（-3.98 ms），32 token 非流式
+  **28.0–29.0 tok/s**、流式 decode **41.5–44.8 tok/s**、单步 p50
+  **41.6–41.9 ms**（FP16 约 50 ms，w8a8 模拟 54.3–55.0 ms）；
+  TP8 target **22.25 ms**、非流式 **26.8–28.9 tok/s**、decode
+  **42.8–46.0 tok/s**、单步 p50 **40.7–41.1 ms**。逻辑 int8 权重在
+  打包后释放，权重显存保持 **11.92 GiB TP4**；内核对拍 cos≥0.9999，
+  LM head int8 0.81ms vs fp16 3.43ms。
 - **2D Full Mesh**：8 卡是 2 行 × 4 列；TP4×2 让每个副本占一行 4 卡（0-3 / 4-7），
   all-reduce 留在行内 HCCS，跨行只做 DP。
 - **性能（旧基线，非 MTP，greedy 流式）**：
@@ -91,12 +101,14 @@
     [docs/implementation.md](docs/implementation.md#36-mtp-投机解码与手工图捕获2026-12-25)
     、[3.7 节](docs/implementation.md#37-tbetik-flashattention-集成qsa2026-12-25)
     与 [3.8 节](docs/implementation.md#38-ascendc-融合-gdn-递推-kernel2026-12-25)。
-- **W8A8 硬件限制**：实测 910A + CANN 9.2 上
+- **W8A8 硬件限制与真 int8 突破**：实测 910A + CANN 9.2 上
   `npu_quant_matmul` / `npu_trans_quant_param` / `npu_weight_quant_batchmatmul`
   均返回 ACLNN error（361001/161001），`torch._int_mm` 回退 CPU。
-  因此实现了 **int8 权重存储 + 即时反量化（W8A16）** 以及可选的
-  **激活 int8 量化模拟（`w8a8`）**，路由专家权重真实存 int8，其余层保持 FP16；
-  算子/加载路径已为未来接入真 int8 GEMM 留好接口。
+  但 CCE 级别的 dav-c100 **`MMAD.s8` 实际可用**，已用 AscendC 实现
+  **真 int8 MoE + LM head**（3.11 节），不再依赖反量化模拟。原有
+  **int8 权重存储 + 即时反量化（W8A16）** 与 **`w8a8` 激活量化模拟**
+  保留为回退/数值对照（`QWEN4_FUSED_MOE=0` 或
+  `QWEN4_910A_LM_HEAD_INT8=0` 时走 torch 路径）。
 
 详细数据与对比见 [docs/implementation.md](docs/implementation.md)。
 
@@ -193,7 +205,8 @@ qwen4-910a/
 | `patches/qwen4_ascend/` | Qwen4 文本核心 + vLLM adapter + sampler fallback | ✅ 已完成并实测 |
 | `scripts/serve_qwen4_tp8.sh` | FP16 TP8 单实例 | ✅ 已实测 |
 | `scripts/serve_qwen4_tp4x2.sh` | TP4×2 两副本（可配 FP16 / int8 专家） | ✅ 已实测 |
-| int8 路由专家 | W8A16 权重存储 + `w8a8` 激活量化模拟 | ✅ 已实现并实测 |
+| int8 路由专家（存储/回退） | W8A16 权重存储 + `w8a8` 激活量化模拟 | ✅ 已实现并实测 |
+| 真 int8 MoE + LM head | CCE `MMAD.s8`；TP4/TP8 实测；逻辑权重打包后释放 | ✅ 已实现并实测（TP4 target 23.22ms、TP8 22.25ms） |
 | MTP 投机解码 + 手工图捕获 | k=1 默认开启；target/draft 固定 T 图；k=2 已实测 | ✅ 已实现并实测（距 100 tok/s 目标仍有差距） |
 | TBE/TIK masked FlashAttention | target QSA 图内集成；H=2/4 kernel + C launcher；`QWEN4_FA910A=0` 可关 | ✅ 已实现并实测（target 35.1→33.0 ms） |
 | AscendC 融合 GDN（前端+递推） | target GDN 图内集成；30 层；`QWEN4_FUSED_GDN=0` 可回退 | ✅ 已实现并实测（target 32.0→约 27 ms） |

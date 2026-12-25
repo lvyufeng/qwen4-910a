@@ -367,6 +367,11 @@ class Qwen4AscendMTP(nn.Module):
     def compute_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
     ) -> torch.Tensor:
+        from .int8_lm_head import lm_head_available, run_int8_lm_head
+
+        lm_head = getattr(self, "lm_head", None)
+        if lm_head is not None and lm_head_available():
+            return run_int8_lm_head(lm_head, hidden_states)
         return F.linear(hidden_states, self.lm_head.weight).float()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):

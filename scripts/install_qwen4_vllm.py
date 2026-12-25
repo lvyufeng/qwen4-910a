@@ -67,6 +67,8 @@ def install(site_packages: Path | None = None, dry_run: bool = False) -> None:
         "graph_decode_spec.py",
         "fa910a.py",
         "fused_gdn.py",
+        "int8_moe.py",
+        "int8_lm_head.py",
         "sampling_fallback.py",
     ):
         shutil.copy2(src / name, dst / name)

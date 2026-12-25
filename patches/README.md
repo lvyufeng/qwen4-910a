@@ -16,7 +16,9 @@
 | `qwen4_ascend/fa910a.py` | TBE/TIK QSA flash attention 内核加载、masked/unmasked launch、静态 slot 管理、task-queue 冲刷 |
 | `qwen4_ascend/fa910a/` | C launcher（`qwen4_fa_lib.c`，`rtKernelLaunchWithFlagV2` + `rtArgsEx_t`）、`Makefile`、`build_kernel.py`、预编译 H=2/H=4 masked 内核（`.o/.json`）与 `libqwen4_fa.so` |
 | `qwen4_ascend/fused_gdn.py` | AscendC 融合 GDN/HC/MoE kernel 加载、launch slot 管理与 task-queue 冲刷 |
-| `qwen4_ascend/fused/` | AscendC 源码（`gdn_front_kernel.cpp`、`gdn_recurrent_kernel.cpp`、`hc_combine_norm_kernel.cpp`、`hc_gate_mean_kernel.cpp`、`moe_gate_up_kernel.cpp`、`moe_down_kernel.cpp`，dav-c100）、C launcher（`qwen4_fused_lib.c`）、`Makefile`、预编译 `.o` 与 `libqwen4_fused.so` |
+| `qwen4_ascend/int8_moe.py` | 真 int8 路由专家：权重量化布局打包（`pack_experts_inplace`，释放逻辑副本）与 eager/prefill CCE 调用（`run_int8_moe_eager`） |
+| `qwen4_ascend/int8_lm_head.py` | 真 int8 LM head：fp16 权重分块量化打包并释放、`compute_logits` 调用 `qwen4_int8_prep_m`/`qwen4_int8_lm_head` |
+| `qwen4_ascend/fused/` | AscendC 源码（`gdn_front_kernel.cpp`、`gdn_recurrent_kernel.cpp`、`hc_combine_norm_kernel.cpp`、`hc_gate_mean_kernel.cpp`、`moe_gate_up_kernel.cpp`、`moe_down_kernel.cpp`、`int8_prep_kernel.cpp`、`int8_moe_gate_up_kernel.cpp`、`int8_moe_down_kernel.cpp`、`int8_prep_m_kernel.cpp`、`int8_lm_head_kernel.cpp`，dav-c100）、C launcher（`qwen4_fused_lib.c`）、`Makefile`、预编译 `.o` 与 `libqwen4_fused.so` |
 | `qwen4_ascend/ngram_state.py` | 投机解码 host 侧 accepted-token 历史与 PLE ngram context |
 | `qwen4_ascend/sampling_fallback.py` | V2 sampler 的 PyTorch fallback：`gumbel_sample`（greedy device fast path + 确定性 CPU Gumbel 非 greedy）、`apply_temperature`、`post_update`、`gather_block_tables`、`compute_slot_mappings`、`prepare_pos_seq_lens` 等，及 `[qwen4-rt]` profiling 包装 |
 | `qwen4_ascend/__init__.py` | 包入口 |
@@ -31,7 +33,8 @@ python scripts/install_qwen4_vllm.py
 `<site-packages>/vllm_ascend/models/qwen4_910a`，并在
 `vllm/model_executor/models/registry.py` 注册 `Qwen4AscendForCausalLM`（幂等，保留备份）。
 修改 `core.py` / `sampling_fallback.py` / `vllm_model.py` 后需重新执行安装脚本再启动服务。
-安装脚本会同时复制 `fa910a.py`、`fa910a/`、`fused_gdn.py` 与 `fused/`
+安装脚本会同时复制 `fa910a.py`、`fa910a/`、`fused_gdn.py`、
+`int8_moe.py`、`int8_lm_head.py` 与 `fused/`
 （含预编译内核和 launcher）。
 
 ## TBE/TIK FlashAttention

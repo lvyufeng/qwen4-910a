@@ -137,6 +137,11 @@ fast path：
 - 若未来驱动/CANN 提供 910A int8 Cube 算子，只需把 `Qwen4MoE` 中反量化后的
   `torch.bmm` 替换为 int8 GEMM + int32 累加即可复用同一套量化存储与加载路径。
 
+> 2026-12-25 更新：已绕过 ACLNN，直接用 CCE 调用 dav-c100 的 `MMAD.s8`
+> 实现真 int8 路由专家与 LM head（见 3.11）。`weight`/`w8a8` 仍保留：
+> `weight` 适合只求显存且不启用 kernel 的场景，`w8a8` 的 torch 反量化
+> 路径作为数值对照与回退（`QWEN4_FUSED_MOE=0` / `QWEN4_910A_LM_HEAD_INT8=0`）。
+
 ## 3. 实测结果
 
 > 请求固定 greedy：`temperature=0, top_k=-1, top_p=1.0`；流式统计 TTFT/TPOT。
@@ -632,6 +637,135 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
   两个小线性、GDN `rmsnorm_gated`/`out_proj`、QSA mask 构建和 host 侧
   调度/拒绝采样。
 
+### 3.11 真 int8 计算：MMAD.s8 路由专家 + LM head（2026-12-25）
+
+- **背景**：3.10 的 FP16 融合 MoE 仍要读 2 倍权重；ACLNN 的 int8 matmul
+  在 910A 上返回 361001，但 dav-c100 的 Cube 单元**实际支持 int8 矩阵乘**
+  （AscendC `Mmad(int32_t, int8_t, int8_t)`，反汇编出现 `MMAD.s8`），
+  可以绕过 ACLNN 直接用 CCE 写 kernel，得到真的 int8 吞吐与带宽收益，
+  而不是 2.3 节的反量化模拟。
+- **硬件/布局验证**：
+  - A 在 L0A 的 zZ 布局：`[K/32][16][32]` int8，fractal 内行主序；
+    权重存成转置 B 的行主序，L0B nZ 布局为 `[K/32][N/16][16][32]`
+    （K 外层、N 内层）；`LoadData` 可直接 GM→L0A、GM→L0B（无需 L1），
+    `MmadParams{m=16,k=K,n=N}` 支持 K 到 2048。
+  - C 在 L0C 为 int32；dav-c100 不支持 `Fixpipe`，L0C→UB 用
+    `DataCopy(blockMode=BLOCK_MODE_MATRIX)`，UB 布局 `[N/16][16][16]`；
+    每个 Nblock 的 row 0 在偏移 `nb*256` int32，可用一次 UB→UB 的
+    strided `DataCopy{blockCount=N/16, blockLen=2, srcStride=30}` 收集。
+  - 单 token 只需 Mmad 的 row 0（矩阵行相互独立），prep 可用
+    `DataCopy{blockCount=K/32, blockLen=1, dstStride=15}` 直接把量化后的
+    32B 行写进每个 fractal，无需清零其余 15 行或写 32KB。
+  - 激活量化：per-token 对称 int8（`scale=max(|x|,1e-8)/127`，
+    `clamp(-127,127)`）；910A 的 `Cast(half→int8, CAST_ROUND)` 实测不是
+    最近舍入（表现为向上取整），改为 `Adds(x,0.5) + CAST_FLOOR` 后与
+    `torch.round` 匹配 99%+（仅 tie / fp16 末位差异 ±1）。
+  - 权重为 per-output-channel 对称 int8 + fp16 scale（与 `core.py`
+    仿真路径完全同一套量化约定）。
+- **新增 CCE kernel（`patches/qwen4_ascend/fused/`）**：
+  - `qwen4_int8_prep`：按行量化 + zZ 打包（stride 写 row 0）。
+  - `qwen4_moe_int8_gate_up`：N=32 同时算 gate16+up16；权重预打包为
+    `[E,G=I/16,H/32,2,16,32]`（Nblk0=gate 16，Nblk1=up 16），scale 为
+    `[E,G,32]`；Mmad 后在 UB 做 int32→fp32、乘激活/权重 scale、
+    `silu(gate)*up`，写 fp16 act。block 数 `T*K*(G/PG)`：TP4（I=128,G=8）
+    取 PG=4→32 blocks；TP8（I=64,G=4）取 PG=4→16 blocks（实测优于
+    PG=2 的 32 blocks：1.67ms vs 1.72ms / 40 层）。
+  - `qwen4_moe_int8_down`：每次 Mmad N=256（16 个 Nblock），权重布局
+    `[E,H/256,I/32,16,16,32]`，block 数 `T*(H/256)`（T=2 时 16 blocks）；
+    每个 block 循环 top-k=8 个专家，把 act 量化结果与权重点积后按
+    `sx * wscale * topk_w` 反量化并 fp32 累加。实测 N=256 优于 N=128
+    （40 层 0.703ms vs 0.785ms）、N=64（1.349ms）、N=512（0.766ms）。
+  - `qwen4_int8_prep_m` + `qwen4_int8_lm_head`：LM head 专用。prep_m 把
+    T≤16 个 token 分别写进同一个 M=16 zZ 的第 0..T-1 行；lm_head kernel
+    以 N=32（64KB B tile）遍历 vocab，64 个 block 分摊 7760 个 N-tile，
+    一次读取 0.508GB int8 权重算 T 个 token 的 logits，输出 fp32
+    `[T,V]`（与 `F.linear(...).float()` 接口一致）。
+  - C launcher 继续用 `rtKernelLaunchWithFlagV2` + 静态 `rtArgsEx_t`
+    参数表（`g_int8_prep/_moe_int8_gu/_moe_int8_dn/_int8_lmh_*`）；
+    `FUSED_MAX` 32→128，避免多次实例化重复注册溢出。
+- **图路径与权重内存**：
+  - 新增 `patches/qwen4_ascend/int8_moe.py`：
+    `pack_experts_inplace` 把逻辑 int8 权重打包成上述布局/scale，然后把
+    `gate_up_proj`/`down_proj`/`gate_up_scale` 替换为空 tensor、真正释放
+    逻辑副本（否则 TP4 会同时驻留 19.4GiB 权重并 OOM；释放后回到
+    11.92GiB）。`run_int8_moe_eager` 用同一套 CCE kernel 处理 prefill
+    （每 chunk T≤16），因此首次请求建图后后续 prefill 不再走慢速
+    torch W8A8 模拟。
+  - `graph_decode_spec.py::_init_fused_moe` 新增 int8 分支（`E≤256`、
+    `I%32==0`、`H%256==0`、`int8_act=True`）：每层 4 个 raw slot
+    （prep_x / gate_up / prep_act / down），40 层共 160；加上 GDN 60 +
+    HC 162 = 382，仍在 512 slot 内。捕获顺序为
+    prep_x→gate_up→prep_act→down；router/shared/topk 与 all-reduce
+    仍走原路径。
+  - LM head 新增 `int8_lm_head.py`：首次 `compute_logits` 时按 8192 行
+    chunk 把 fp16 `lm_head.weight`（1.017GB，全 TP rank 复制）量化为
+    int8 打包权重（0.508GB）并释放 fp16 副本；target 与 MTP draft 的
+    `compute_logits` 都走同一 helper（T>16 自动按 16 行分块）。
+    `QWEN4_910A_LM_HEAD_INT8=0` 可关闭；`QWEN4_FUSED_MOE=0` 关闭
+    int8 MoE kernel（回退 2.3 的 torch 模拟）。
+- **数值验证（真机，对比 torch W8A8 参考）**：
+  - `scripts/test_int8_moe.py`：TP4(I=128) T=2/T=16 cos
+    **0.999925/0.999933**，maxdiff 0.0021/0.0025；TP8(I=64) T=2/T=16
+    cos **0.999958/0.999948**，maxdiff 0.0007/0.0016。全部 PASS。
+  - `scripts/test_int8_lm_head.py`：V=4096 T=2/T=1/T=16 cos
+    **0.999996/0.999996/0.999997**，maxdiff 0.0055/0.0055/0.0076，
+    top-1 2/2、1/1、15/16；V=248320 T=2 cos 0.999996、top-1 2/2。
+  - 40 层 int8 MoE 图（prep_x+gate_up+prep_act+down，含 40 层独立权重
+    避免 L2 复用）：TP4 **1.646ms**（旧 FP16 raw 5.03ms，**3.06×**），
+    TP8 **1.444ms**（旧 FP16 raw 3.31ms，**2.29×**）；其中 TP4
+    prep_x 0.189ms、gate_up 0.723ms、prep_act 0.284ms、down 0.695ms。
+  - LM head 单算子（V=248320,T=2,H=2048）：int8 **0.813ms** vs fp16
+    **3.428ms**（**4.2×**）。
+- **端到端实测（TP4，4 卡，MTP k=1，greedy，与 3.6/3.10 同配置；同一台机、
+  同一份代码分别以 FP16 与真 int8 重启实测）**：
+  - 40/40 层全部启用（`target T=2 kind=int8 layers=[0..39]`），权重
+    加载仍 **11.92 GiB**（逻辑 int8 权重释放后与纯 W8A8 加载一致）。
+  - target 图执行（profile）：**27.81ms（FP16）→ 23.22ms（int8）**，
+    **-4.59ms / -16.5%**；target replay **29.55→25.31ms**；
+    draft exec 2.32→1.97ms。
+  - target `compute_logits`（同 profile 口径）：**6.00ms（FP16）→
+    1.25ms（int8）**；作为对照，w8a8 模拟为 5.1ms，文档早期 FP16
+    基线为 3.58ms。draft 也走同一 int8 LM head。
+  - 32 token 非流式：**25.10–26.17（FP16）→28.0–29.0 tok/s（int8）**
+    （3 次 28.76/27.98/29.04；**+11.5%**）；此前 w8a8 模拟
+    22.3–23.1 tok/s。
+  - 流式 decode 段：**37.2–38.2（FP16）→41.5–44.8 tok/s（int8）**；
+    单步间隔 p50 **49.30–49.52→41.63–41.93ms**（**-7.7ms/step，
+    -15.4%**）；w8a8 模拟为 54.3–55.0ms；暖 TTFT 0.39–0.55s
+    （FP16 0.34–0.36s，差异来自首次 prompt 的 eager 同步开销）。
+  - 输出连贯（如 "The capital of France is not London..."）；
+    TP4 已全面快于 FP16 TP8 文档基线（target 约 24.8–25.5ms、非流式
+    25.0–27.2 tok/s、decode 37.9–38.3 tok/s）。
+  - **端到端文本对比**（同机 FP16 TP4 vs 真 int8 TP4，10 个同长度
+    prompt，greedy）：`max_tokens=1` 首 token 一致 **7/10**
+    （France/Spain/Germany/China/Brazil/Canada/Russia 一致；Italy
+    Rome→`__`、Japan Tokyo→`...`、India located→New 为近 tie/分支
+    差异）；`max_tokens=4` 完整 4-token 序列一致 **5/10**。作为对照，
+    3.3 节 torch `w8a8` 模拟为 9/10 与 5/10；注意 MTP greedy 路径
+    本就有近 tie 分支翻转（3.6.4），同一 FP16 副本重复运行也会出现
+    不同续写，因此该对比为参考而非严格确定性误差。
+  - **TP8（8 卡，同样 MTP k=1）**：40/40 层启用（`blocks_gu=16
+    blocks_dn=16`，I=64）；target 图执行 **22.25ms**（FP16 文档基线
+    24.75–25.5ms，**-2.5～-3.25ms**），target replay **23.82ms**，
+    draft exec 1.83ms，compute_logits 1.29ms；流式 decode 段
+    **42.8–46.0 tok/s**（3 次 45.96/42.77/45.50），单步间隔 p50
+    **40.7–41.1ms**；32 token 非流式 **26.8–28.9 tok/s**（3 次
+    28.87/27.79/26.82）；暖 TTFT 0.40–0.57s；输出连贯。
+  - 与 3.10 的 FP16 TP8 基线对比：target device **24.8–25.5→22.25ms**，
+    step 约 46→41ms，非流式 25.0–27.2→26.8–28.9 tok/s，
+    decode 37.9–38.3→42.8–46.0 tok/s（约 **+15–20%**）。
+- **已知限制**：
+  - 首次新 prompt 长度仍会触发 CANN/TBE 首次编译（与 4.1 同因，与
+    int8 无关；同长度后续请求正常）。
+  - 新 prompt 长度的**首次 prefill** 在打包前仍走 torch W8A8 模拟
+    （首次建图后已打包的层走 eager int8 kernel）；建图后 TP4 首次
+    prefill 后权重驻留降到 11.92GiB。
+  - LM head 的权重打包在 engine 初始化 warmup 时首次触发，会带来约
+    30–40s 的一次性启动开销（30 个 chunk 的 ACLNN 首次编译）。
+  - 小于 32 token 的 batch 或非常规 vocab（V%32!=0）会回退 fp16 路径。
+  - 当前 int8 只覆盖 MoE 路由专家与 LM head；GDN/QSA/HC/router/shared
+    仍为 FP16。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度会触发首次编译**：当前 bucket 只固定了 MoE/HC 的 T（16），
@@ -658,14 +792,16 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
    机器有 755GB，足够，但多实例部署需计入 host RAM。
 8. **vision 仍不支持**：只加载文本主干与 MTP 权重；vision 塔权重加载时跳过
    （loader 报告 `ignored_aux: 394` 含 vision 等 aux 权重）。
-9. **未达到 100 tok/s 目标**：MTP + 图路径实测端到端约 **26–27 tok/s**、
-   decode 段约 **38 tok/s**（k=1，TP8，greedy，32 token），距离单路
-   >100 tok/s 仍有约 2.6× 差距。主要受 target 图 **约 24.9 ms/step**
-   限制（已集成 masked TBE FA、AscendC GDN 前端+递推、HC combine+gate
-   与 MoE gate_up/down kernel；剩余热点是 MoE router/shared/topk、
-   HC 两个小线性、QSA mask 构建以及 host 侧调度/拒绝采样）。后续方向：
-   HC 小 GEMV 与 `lora` 激活融合、router/shared/topk 融合、host 与
-   target 执行重叠、图内多步/更深的 MTP 验证。
+9. **未达到 100 tok/s 目标**：引入真 int8 MoE + int8 LM head 后，
+   TP8 MTP + 图路径实测 32 token 非流式 **26.8–28.9 tok/s**、流式
+   decode 段 **42.8–46.0 tok/s**、单步 p50 **40.7–41.1 ms**，
+   target 图执行 **22.25 ms/step**（TP4：非流式 28.0–29.0 tok/s、
+   step p50 41.6–41.9ms、target 23.22ms）；距离单路 >100 tok/s 仍有
+   约 2.2–2.3× 差距。剩余热点是 MoE router/shared/topk、HC 两个小
+   线性、GDN/QSA 投影、QSA mask 构建以及 host 侧调度/拒绝采样（约
+   15ms/step 的 host 开销现在与 target 图同量级）。后续方向：HC/GDN
+   小线性 int8 或融合 kernel、router/shared/topk 融合、host 与 target
+   执行重叠、图内多步/更深的 MTP 验证。
 10. **MTP greedy 分支非确定性**：MTP + 图路径下同一 prompt 重复运行仍可能出现
     "Germany is Berlin" / "Spain is Madrid" 等正确但非预期的分支翻转（详见 3.6.4）；
   旧非 MTP 也有类似近 tie 翻转，但 MTP 路径频率更高，根因尚未完全定位。
@@ -687,6 +823,14 @@ ADDITIONAL_CONFIG='{"enable_cpu_binding": false}' \
 # 3b) 32 token 吞吐（usage.completion_tokens 口径）与关闭 MTP
 python scripts/bench_qwen4.py --non-stream --max-tokens 32
 SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh > /data/qwen4_real_serve.log 2>&1 &
+# 3c) 真 int8 MoE + LM head（TP4 示例；TP8 用 ASCEND_RT_VISIBLE_DEVICES=0,...,7 TP_SIZE=8）
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 TP_SIZE=4 PORT=18000 \
+  QWEN4_FA910A=1 QWEN4_GRAPH_SYNC_EACH_CHUNK=0 QWEN4_FUSED_GDN=1 \
+  QWEN4_FUSED_HC=1 QWEN4_FUSED_MOE=1 EXPERTS_INT8=w8a8 \
+  bash scripts/serve_qwen4_tp8.sh > /data/qwen4_int8_serve.log 2>&1 &
+# 3d) int8 内核对拍（需要空闲 NPU，例如 TEST_NPU=4）
+TEST_NPU=4 python scripts/test_int8_moe.py
+TEST_NPU=4 BENCH=1 python scripts/test_int8_lm_head.py
 
 # 4) TP4 × 2：两个副本都用 FP16
 bash scripts/serve_qwen4_tp4x2.sh > /data/qwen4_tp4_launch.log 2>&1 &
