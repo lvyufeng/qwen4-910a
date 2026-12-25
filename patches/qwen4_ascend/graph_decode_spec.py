@@ -818,7 +818,7 @@ class SpecTargetGraphRunner(_GraphBase):
                 E = int(moe.num_experts)
                 if (
                     E != 256
-                    or I != 64
+                    or I not in (64, 128)
                     or K <= 0
                     or T * K > 16
                     or int(moe.hidden_size) != H

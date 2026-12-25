@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #!/usr/bin/env python3
-"""Correctness test for fused MoE gate-up and down kernels."""
+"""Correctness test for fused MoE gate-up and down kernels.
+
+Usage: python scripts/test_fused_moe.py [I]
+I is the per-rank intermediate size: 64 (TP8, default) or 128 (TP4).
+"""
 from __future__ import annotations
 
 import ctypes
@@ -17,12 +21,12 @@ from patches.qwen4_ascend.graph_decode import _Acl
 from patches.qwen4_ascend.fused_gdn import FusedGdn
 
 
-def main() -> None:
+def main(I: int = 64) -> None:
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
     fg = FusedGdn()
     assert fg.has_moe, "MoE kernels not loaded"
-    T, K, I, H, E = 2, 8, 64, 2048, 256
+    T, K, H, E = 2, 8, 2048, 256
     IC = 16
     HC = 128
     torch.manual_seed(11)
@@ -157,4 +161,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(int(sys.argv[1]) if len(sys.argv) > 1 else 64)

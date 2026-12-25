@@ -17,7 +17,9 @@
 //   out      : fp16 [T, H]
 //   params   : int32 [5] {T, K, I, H, H_CHUNK}
 //
-// Blocks: T*(H/H_CHUNK); requires I == 64, H % H_CHUNK == 0, T*K <= 16.
+// Blocks: T*(H/H_CHUNK); requires I in {64, 128}, H % H_CHUNK == 0,
+// T*K <= 16.  For I == 128 each row is reduced as two 64-wide halves and
+// summed; this supports TP4 where the local intermediate is 128.
 #include "kernel_operator.h"
 
 using namespace AscendC;
@@ -59,7 +61,7 @@ extern "C" __global__ __aicore__ void qwen4_moe_down(
     TPipe pipe;
     TBuf<TPosition::VECCALC> b_topk16, b_a16, b_w16, b_out16, b_red16;
     TBuf<TPosition::VECCALC> b_a32, b_a_rep, b_w32, b_tmp, b_acc, b_wvec;
-    TBuf<TPosition::VECCALC> b_red, b_red32;
+    TBuf<TPosition::VECCALC> b_red, b_red2, b_red32;
     const int32_t i16_bytes = ((I * (int32_t)sizeof(half) + 31) / 32) * 32;
     const int32_t i32_bytes = ((I * (int32_t)sizeof(float) + 31) / 32) * 32;
     const int32_t batch16_bytes =
@@ -80,6 +82,7 @@ extern "C" __global__ __aicore__ void qwen4_moe_down(
     pipe.InitBuffer(b_acc, hc32_bytes);
     pipe.InitBuffer(b_wvec, ROWS * (int32_t)sizeof(float));
     pipe.InitBuffer(b_red, ROWS * (int32_t)sizeof(float));
+    pipe.InitBuffer(b_red2, ROWS * (int32_t)sizeof(float));
     pipe.InitBuffer(b_red32, ROWS * (int32_t)sizeof(float));
 
     LocalTensor<half> topk16 = b_topk16.Get<half>();
@@ -94,6 +97,7 @@ extern "C" __global__ __aicore__ void qwen4_moe_down(
     LocalTensor<float> acc = b_acc.Get<float>();
     LocalTensor<float> wvec = b_wvec.Get<float>();
     LocalTensor<float> red = b_red.Get<float>();
+    LocalTensor<float> red2 = b_red2.Get<float>();
     LocalTensor<float> red32 = b_red32.Get<float>();
 
     GlobalTensor<half> act_g, down_g, topk_g, out_g;
@@ -132,7 +136,15 @@ extern "C" __global__ __aicore__ void qwen4_moe_down(
             PipeBarrier<PIPE_V>();
             Mul(tmp, w32, a_rep, ROWS * I);
             PipeBarrier<PIPE_V>();
-                WholeReduceSum(red[0], tmp[0], I, ROWS, 1, 1, I / 8);
+            if (I == 64) {
+                WholeReduceSum(red[0], tmp[0], 64, ROWS, 1, 1, 8);
+            } else if (I == 128) {
+                // I == 128 (TP4): two 64-wide halves per row.
+                WholeReduceSum(red[0], tmp[0], 64, ROWS, 1, 1, 16);
+                WholeReduceSum(red2[0], tmp[64], 64, ROWS, 1, 1, 16);
+                PipeBarrier<PIPE_V>();
+                Add(red[0], red[0], red2[0], ROWS);
+            }
             PipeBarrier<PIPE_V>();
             Cast(red16, red, RoundMode::CAST_NONE, ROWS);
             PipeBarrier<PIPE_V>();
