@@ -43,6 +43,7 @@ def _prof_add(name: str, dt: float) -> None:
 
 
 _TORCH_NPU_RMS = None
+_PREFILL_FIXED_LOGGED: set[tuple[int, ...]] = set()
 
 
 def _rms_norm_op(
@@ -73,6 +74,124 @@ def _quantize_activation_fp16(x: torch.Tensor, dtype: torch.dtype) -> torch.Tens
     scale = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
     q = torch.round(xf / scale).clamp_(-127.0, 127.0) * scale
     return q.to(dtype)
+
+
+def _fixed_prefill_shape(
+    t_total: int,
+    qsl_cpu: list[int],
+    computed_cpu: list[int],
+) -> tuple[int, int, int] | None:
+    """Return (pad_len, valid_q_len, comp) for the single-request fixed path.
+
+    The vLLM wrapper pads the whole prefill chunk to a fixed token bucket
+    (default 16).  GDN/QSA/PLE still used the actual per-request ``q_len``
+    for their internal tensor ops, so every new prompt length compiled a
+    fresh ACLNN/TBE kernel set.  This fast path pads the per-request work to
+    the bucket as well; padding tokens are masked out of state updates and
+    only valid rows are kept in the output.  Multi-request batches and decode
+    (q_len == 1) keep the legacy path.
+    """
+    if os.environ.get("QWEN4_910A_PREFILL_FIXED", "1") in (
+        "",
+        "0",
+        "false",
+        "False",
+    ):
+        return None
+    if len(computed_cpu) != 1 or len(qsl_cpu) != 2:
+        return None
+    if int(qsl_cpu[0]) != 0:
+        return None
+    q_len = int(qsl_cpu[1]) - int(qsl_cpu[0])
+    try:
+        pad_len = int(os.environ.get("QWEN4_910A_PREFILL_PAD", "16"))
+    except ValueError:
+        pad_len = 16
+    if q_len <= 1:
+        return None
+    if pad_len <= 1 or q_len > pad_len:
+        if os.environ.get("QWEN4_910A_PREFILL_DEBUG", "0") not in (
+            "",
+            "0",
+            "false",
+            "False",
+        ):
+            key = (int(t_total), q_len, int(computed_cpu[0]), pad_len, 0)
+            if key not in _PREFILL_FIXED_LOGGED:
+                _PREFILL_FIXED_LOGGED.add(key)
+                print(
+                    f"[prefill-fixed] OFF t_total={t_total} q_len={q_len} "
+                    f"comp={computed_cpu[0]} P={pad_len} (q_len>P)",
+                    flush=True,
+                )
+        return None
+    if int(t_total) < pad_len:
+        if os.environ.get("QWEN4_910A_PREFILL_DEBUG", "0") not in (
+            "",
+            "0",
+            "false",
+            "False",
+        ):
+            key = (int(t_total), q_len, int(computed_cpu[0]), pad_len, 1)
+            if key not in _PREFILL_FIXED_LOGGED:
+                _PREFILL_FIXED_LOGGED.add(key)
+                print(
+                    f"[prefill-fixed] OFF t_total={t_total} q_len={q_len} "
+                    f"comp={computed_cpu[0]} P={pad_len} (t_total<P)",
+                    flush=True,
+                )
+        return None
+    if os.environ.get("QWEN4_910A_PREFILL_DEBUG", "0") not in (
+        "",
+        "0",
+        "false",
+        "False",
+    ):
+        key = (int(t_total), q_len, int(computed_cpu[0]), pad_len, 2)
+        if key not in _PREFILL_FIXED_LOGGED:
+            _PREFILL_FIXED_LOGGED.add(key)
+            print(
+                f"[prefill-fixed] ON t_total={t_total} q_len={q_len} "
+                f"comp={computed_cpu[0]} P={pad_len}",
+                flush=True,
+            )
+    return pad_len, q_len, int(computed_cpu[0])
+
+
+def _extend_fixed_rows(x: torch.Tensor | None, rows: int) -> torch.Tensor | None:
+    """Return a fixed ``rows``-row view of ``x`` without an NPU copy.
+
+    vLLM hands models slices of persistent buffers (for example
+    ``input_buffers.input_ids[:T]``).  Reading the remaining rows of the same
+    storage as padding keeps every downstream op at the bucket shape and
+    avoids a shape-``T`` copy/index_select kernel compiling for each new
+    prompt length.  Padded rows are masked by the fixed prefill paths; if the
+    underlying storage is too small we return ``None`` so callers can fall
+    back to an explicit copy.
+    """
+    if x is None:
+        return None
+    if int(x.shape[0]) >= rows:
+        return x[:rows]
+    try:
+        storage = x.untyped_storage()
+        if storage is None:
+            return None
+        elem_size = int(x.element_size())
+        base = int(x.storage_offset())
+        stride0 = int(x.stride(0))
+        inner = 1
+        for d in range(1, x.dim()):
+            inner *= int(x.shape[d])
+        if int(x.stride(-1)) != 1:
+            return None
+        needed = base + (rows - 1) * stride0 + inner
+        if needed * elem_size > int(storage.nbytes()):
+            return None
+        shape = (rows,) + tuple(int(s) for s in x.shape[1:])
+        return x.as_strided(shape, x.stride(), x.storage_offset())
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -560,6 +679,9 @@ class Qwen4GDN(nn.Module):
         computed_cpu: list[int],
     ) -> torch.Tensor:
         t_total, hidden = x.shape
+        fixed = _fixed_prefill_shape(t_total, qsl_cpu, computed_cpu)
+        if fixed is not None:
+            return self._forward_prefill_fixed(x, fixed)
         pa = _prof_active()
         if pa:
             t_proj = time.perf_counter()
@@ -699,6 +821,161 @@ class Qwen4GDN(nn.Module):
             )
             if pa:
                 _prof_add("gdn_out", time.perf_counter() - t_out)
+        return self.tp.all_reduce(out)
+
+    def _forward_prefill_fixed(
+        self,
+        x: torch.Tensor,
+        fixed: tuple[int, int, int],
+    ) -> torch.Tensor:
+        """Fixed-shape prefill path (see :func:`_fixed_prefill_shape`).
+
+        All projection / conv / recurrence tensors have shape ``pad_len`` so
+        the ACLNN/TBE kernels are reused for every prompt length in the
+        bucket.  Padding rows have ``decay=1, beta=0`` so the recurrent state
+        (and the rollback snapshots) only advance on the valid tokens.
+        """
+        P, q_len, comp = fixed
+        t_total, hidden = x.shape
+        pa = _prof_active()
+        req = 0
+        if pa:
+            t_proj = time.perf_counter()
+        x_p = x[:P]
+        proj = F.linear(x_p, self._fused_in_weight())
+        qkv, z, a, b = proj.split(
+            [self.qkv_local, self.z_local, self.local_v_heads, self.local_v_heads],
+            dim=-1,
+        )
+        if pa:
+            _prof_add("gdn_proj", time.perf_counter() - t_proj)
+
+        ratio = self.local_v_heads // self.local_k_heads
+        q_dim = self.local_k_heads * self.head_k_dim
+        v_dim = self.local_v_heads * self.head_v_dim
+        qk_scale = self.head_k_dim ** -0.5
+        w_conv = self.conv1d.weight
+
+        state = self._states.get(req)
+        if state is None or comp == 0:
+            if pa:
+                t_conv = time.perf_counter()
+            conv_state = torch.zeros(
+                self.conv_kernel - 1,
+                self.qkv_local,
+                dtype=x.dtype,
+                device=x.device,
+            )
+            ssm = torch.zeros(
+                self.local_v_heads,
+                self.head_v_dim,
+                self.head_k_dim,
+                dtype=torch.float32,
+                device=x.device,
+            )
+            state = [conv_state, ssm]
+            self._states[req] = state
+            self._state_pos[req] = 0
+            self._snapshots[req] = {}
+            if pa:
+                _prof_add("gdn_state", time.perf_counter() - t_conv)
+        else:
+            cur_end = self._state_pos.get(req, comp)
+            if comp < cur_end:
+                snap = self._snapshots.get(req, {}).get(comp)
+                if snap is not None:
+                    state = [snap[0].clone(), snap[1].clone()]
+                    self._states[req] = state
+        conv_state, ssm = state
+
+        if pa:
+            t_conv = time.perf_counter()
+        xin = torch.cat([conv_state, qkv], dim=0)  # [keep + P, qkv_local]
+        y = F.conv1d(
+            xin.transpose(0, 1).unsqueeze(0),
+            w_conv,
+            groups=self.qkv_local,
+        )
+        y = y.squeeze(0).transpose(0, 1)
+        y = F.silu(y)
+        keep = self.conv_kernel - 1
+        if keep > 0:
+            # Last `keep` rows of [old_conv_state, new_valid_tokens]; indices
+            # are fixed-length (q_len is data, not a shape).
+            idx_keep = torch.arange(keep, device=x.device) + q_len
+            new_conv_state = xin.index_select(0, idx_keep).clone()
+            state[0] = new_conv_state
+        if pa:
+            _prof_add("gdn_conv", time.perf_counter() - t_conv)
+
+        if pa:
+            t_prep = time.perf_counter()
+        q, k, v = y.split([q_dim, q_dim, v_dim], dim=-1)
+        q = q.view(P, self.local_k_heads, self.head_k_dim).float()
+        k = k.view(P, self.local_k_heads, self.head_k_dim).float()
+        v = v.view(P, self.local_v_heads, self.head_v_dim)
+        qk = torch.cat([q, k], dim=1)
+        qk = qk * torch.rsqrt((qk * qk).sum(-1, keepdim=True) + 1e-6)
+        q, k = qk.split([self.local_k_heads, self.local_k_heads], dim=1)
+        q = q * qk_scale
+        if ratio != 1:
+            q = q.repeat_interleave(ratio, dim=1)
+            k = k.repeat_interleave(ratio, dim=1)
+
+        a_s = a.float() + self._dt_bias32().unsqueeze(0)
+        g = self._a_neg().unsqueeze(0) * F.softplus(a_s)  # [P, HV]
+        beta = torch.sigmoid(b.float())
+        valid = torch.arange(P, device=x.device) < q_len
+        zero_g = torch.zeros_like(g)
+        zero_b = torch.zeros_like(beta)
+        # Padding steps: decay = exp(0) = 1, beta = 0 -> state unchanged.
+        g = torch.where(valid.unsqueeze(-1), g, zero_g)
+        beta = torch.where(valid.unsqueeze(-1), beta, zero_b)
+        z_s = z.view(P, self.local_v_heads, self.head_v_dim)
+        if pa:
+            _prof_add("gdn_prep", time.perf_counter() - t_prep)
+
+        if pa:
+            t_rec = time.perf_counter()
+        o = torch.empty(
+            P,
+            self.local_v_heads,
+            self.head_v_dim,
+            dtype=torch.float32,
+            device=x.device,
+        )
+        snapshots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for t in range(P):
+            if t < q_len:
+                if keep > 0:
+                    conv_snap = xin[t : t + keep].clone()
+                else:
+                    conv_snap = torch.empty(
+                        0, self.qkv_local, dtype=x.dtype, device=x.device
+                    )
+                snapshots[comp + t] = (conv_snap, ssm.clone())
+            decay = torch.exp(g[t]).view(self.local_v_heads, 1, 1)
+            ssm.mul_(decay)
+            kt = k[t]
+            vt = v[t].float()
+            proj_t = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
+            vhat = (vt - proj_t) * beta[t].unsqueeze(-1)
+            ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
+            qt = q[t]
+            o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
+        self._snapshots[req] = snapshots
+        self._state_pos[req] = comp + q_len
+        if pa:
+            _prof_add("gdn_recur", time.perf_counter() - t_rec)
+
+        if pa:
+            t_out = time.perf_counter()
+        o_norm = self._rmsnorm_gated(o, z_s, self.norm.weight)
+        y_out = F.linear(o_norm.reshape(P, -1), self.out_proj.weight)
+        out = torch.zeros_like(x)
+        out[:P] = y_out
+        if pa:
+            _prof_add("gdn_out", time.perf_counter() - t_out)
         return self.tp.all_reduce(out)
 
     def _rmsnorm_gated(
@@ -860,6 +1137,9 @@ class Qwen4Attention(nn.Module):
         computed_cpu: list[int],
     ) -> torch.Tensor:
         t_total, _ = x.shape
+        fixed = _fixed_prefill_shape(t_total, qsl_cpu, computed_cpu)
+        if fixed is not None:
+            return self._forward_prefill_fixed(x, positions, fixed)
         pa = _prof_active()
         if pa:
             t_proj = time.perf_counter()
@@ -991,6 +1271,137 @@ class Qwen4Attention(nn.Module):
         y = F.linear(out.reshape(t_total, -1), self.o_proj.weight)
         if pa:
             _prof_add("qsa_out", time.perf_counter() - t_out)
+        return self.tp.all_reduce(y)
+
+    def _forward_prefill_fixed(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        fixed: tuple[int, int, int],
+    ) -> torch.Tensor:
+        """Fixed-shape prefill attention path.
+
+        Q/K/V projections, query/key/value tensors and the attention matmuls
+        all use the bucket length P (and a single fixed KV window) instead of
+        the actual prompt q_len.  The KV cache write also writes P rows at
+        ``comp``; rows past the valid prompt positions are causally masked for
+        every valid query and are overwritten by the next chunk, so the
+        attention result for valid tokens is unchanged.
+        """
+        P, q_len, comp = fixed
+        t_total = x.shape[0]
+        pa = _prof_active()
+        if pa:
+            t_proj = time.perf_counter()
+        q_out = self.local_heads * 2 * self.head_dim
+        kv_out = self.local_kv_heads * self.head_dim
+        x_p = x[:P]
+        qkv = F.linear(x_p, self._fused_qkv_weight())
+        q_flat, k_flat, v_flat = qkv.split([q_out, kv_out, kv_out], dim=-1)
+        q_gate = q_flat.view(P, self.local_heads, 2 * self.head_dim)
+        q, gate = q_gate.chunk(2, dim=-1)
+        k = k_flat.view(P, self.local_kv_heads, self.head_dim)
+        v = v_flat.view(P, self.local_kv_heads, self.head_dim)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        q, k = self._apply_rope(q, k, positions[:P])
+        if pa:
+            _prof_add("qsa_proj", time.perf_counter() - t_proj)
+
+        gqa_ratio = self.local_heads // self.local_kv_heads
+        dec_pad = int(getattr(self, "decode_kv_pad", 0) or 0)
+        if dec_pad > 0:
+            need_pad = max(dec_pad, P)
+        else:
+            need_pad = P
+            while need_pad < comp + q_len:
+                need_pad *= 2
+        req = 0
+        cap_needed = comp + P
+        state = self._kv_states.get(req)
+        if state is None or comp == 0:
+            cap = max(need_pad + P, cap_needed, 64)
+            state = [
+                torch.zeros(
+                    cap,
+                    self.local_kv_heads,
+                    self.head_dim,
+                    dtype=x.dtype,
+                    device=x.device,
+                ),
+                torch.zeros(
+                    cap,
+                    self.local_kv_heads,
+                    self.head_dim,
+                    dtype=x.dtype,
+                    device=x.device,
+                ),
+            ]
+            self._kv_states[req] = state
+        elif state[0].shape[0] < cap_needed:
+            old_cap = state[0].shape[0]
+            cap = max(need_pad + P, cap_needed, old_cap * 2)
+            new_k = torch.zeros(
+                cap,
+                self.local_kv_heads,
+                self.head_dim,
+                dtype=x.dtype,
+                device=x.device,
+            )
+            new_v = torch.zeros(
+                cap,
+                self.local_kv_heads,
+                self.head_dim,
+                dtype=x.dtype,
+                device=x.device,
+            )
+            valid_n = min(comp, old_cap)
+            new_k[:valid_n] = state[0][:valid_n]
+            new_v[:valid_n] = state[1][:valid_n]
+            state = [new_k, new_v]
+            self._kv_states[req] = state
+        kb, vb = state
+        kb[comp : comp + P] = k
+        vb[comp : comp + P] = v
+        k_all = kb[:need_pad]
+        v_all = vb[:need_pad]
+        if gqa_ratio != 1:
+            k_all = k_all.repeat_interleave(gqa_ratio, dim=1)
+            v_all = v_all.repeat_interleave(gqa_ratio, dim=1)
+        qh = q.float().permute(1, 0, 2)  # [H, P, D]
+        kh = k_all.float().permute(1, 0, 2)  # [H, need_pad, D]
+        vh = v_all.float().permute(1, 0, 2)
+        scores = torch.matmul(qh, kh.transpose(-1, -2)) * self.scale
+        q_pos = comp + torch.arange(
+            P, dtype=torch.long, device=x.device
+        ).view(P, 1)
+        k_pos = torch.arange(
+            need_pad, dtype=torch.long, device=x.device
+        ).view(1, need_pad)
+        mask = k_pos > q_pos
+        scores = scores.masked_fill(mask.unsqueeze(0), float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        o = torch.matmul(probs, vh)  # [H, P, D]
+        out = torch.zeros(
+            P,
+            self.local_heads,
+            self.head_dim,
+            dtype=x.dtype,
+            device=x.device,
+        )
+        out.copy_(o.permute(1, 0, 2).to(out.dtype))
+        if pa:
+            _prof_add("qsa_attn", time.perf_counter() - t_proj)
+
+        out = out * torch.sigmoid(gate.float()).to(out.dtype)
+        y_p = F.linear(out.reshape(P, -1), self.o_proj.weight)
+        y = torch.zeros(
+            t_total,
+            y_p.shape[1],
+            dtype=y_p.dtype,
+            device=y_p.device,
+        )
+        y[:P] = y_p
         return self.tp.all_reduce(y)
 
 
@@ -1628,6 +2039,16 @@ class Qwen4PLE(nn.Module):
         ngram_context: torch.Tensor | None = None,
     ) -> torch.Tensor:
         t_total = hidden_states.shape[0]
+        fixed = _fixed_prefill_shape(t_total, qsl_cpu, computed_cpu)
+        if fixed is not None:
+            return self._forward_prefill_fixed(
+                hidden_states,
+                input_ids,
+                qsl_cpu,
+                computed_cpu,
+                ngram_context,
+                fixed,
+            )
         ids_cpu = input_ids.detach().to("cpu", non_blocking=False).reshape(-1)
         # Compute host embeddings per request chunk (ngram context resets at EOS).
         emb_chunks = []
@@ -1660,7 +2081,11 @@ class Qwen4PLE(nn.Module):
             ngram_ids = self.ple_embedding.ngram_ids_for_request(
                 torch.tensor(tokens, dtype=torch.long), ctx
             )
-            seq_ctx = (ctx + tokens)[-self.ngram_ctx_len :]
+            seq_ctx = (
+                (ctx + tokens)[-self.ngram_ctx_len :]
+                if self.ngram_ctx_len > 0
+                else []
+            )
             self._ngram_ctx[req] = seq_ctx
             emb_chunks.append(
                 (start, end, self.ple_embedding.embed_ids(ngram_ids, hidden_states.device))
@@ -1736,6 +2161,128 @@ class Qwen4PLE(nn.Module):
                 self._snapshots[req] = {}
             self._state_pos[req] = comp + q_len
         return gated_value.reshape(t_total, self.hc_hidden_size) + conv_out
+
+    def _forward_prefill_fixed(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        qsl_cpu: list[int],
+        computed_cpu: list[int],
+        ngram_context: torch.Tensor | None,
+        fixed: tuple[int, int, int],
+    ) -> torch.Tensor:
+        P, q_len, comp = fixed
+        t_total = hidden_states.shape[0]
+        req = 0
+        ids_cpu = input_ids.detach().to("cpu", non_blocking=False).reshape(-1)
+        if comp == 0:
+            ctx = [self.eos_token_id] * self.ngram_ctx_len
+        elif ngram_context is not None and req < ngram_context.shape[0]:
+            ctx = ngram_context[req].detach().to("cpu").tolist()
+            ctx = [int(x) for x in ctx]
+            if len(ctx) < self.ngram_ctx_len:
+                ctx = [self.eos_token_id] * (
+                    self.ngram_ctx_len - len(ctx)
+                ) + ctx
+            ctx = ctx[-self.ngram_ctx_len :]
+        else:
+            ctx = self._ngram_ctx.get(req)
+            if ctx is None:
+                ctx = [self.eos_token_id] * self.ngram_ctx_len
+        tokens = ids_cpu[:q_len].tolist()
+        ngram_ids = self.ple_embedding.ngram_ids_for_request(
+            torch.tensor(tokens, dtype=torch.long), ctx
+        )
+        # Pad the host ids to P rows so embed_ids' table gather and TP
+        # all-reduce always use one fixed shape (rows after q_len are padded
+        # with the last valid id and are masked out of the conv state).
+        if q_len < P:
+            ids_p = torch.cat(
+                [ngram_ids, ngram_ids[-1:].expand(P - q_len, -1)], dim=0
+            )
+        else:
+            ids_p = ngram_ids
+        self._ngram_ctx[req] = (
+            (ctx + tokens)[-self.ngram_ctx_len :]
+            if self.ngram_ctx_len > 0
+            else []
+        )
+        emb = self.ple_embedding.embed_ids(ids_p, hidden_states.device)
+
+        x_p = hidden_states[:P]
+        key = self.key_proj(emb)
+        value = self.value_proj(emb)
+        key = key.view(P, self.hc_count, self.hidden_size)
+        query = x_p.view(P, self.hc_count, self.hidden_size)
+        key = self.norm_key(key.reshape(P, self.hc_hidden_size)).view(
+            P, self.hc_count, self.hidden_size
+        )
+        query = self.norm_query(
+            query.reshape(P, self.hc_hidden_size)
+        ).view(P, self.hc_count, self.hidden_size)
+        gate = (key.float() * query.float()).sum(dim=-1, keepdim=True) / math.sqrt(
+            self.hidden_size
+        )
+        gate = torch.sigmoid(
+            torch.sign(gate) * gate.abs().clamp_min(1e-6).sqrt()
+        ).to(hidden_states.dtype)
+        gated_value = gate * value.unsqueeze(-2)  # [P, HC, H]
+        norm_flat = self.norm_conv(
+            gated_value.reshape(P, self.hc_hidden_size)
+        )
+
+        if comp == 0 or req not in self._conv_states:
+            state = torch.zeros(
+                self.conv_state_len,
+                self.hc_hidden_size,
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            self._state_pos[req] = 0
+            self._snapshots[req] = {}
+        else:
+            cur_end = self._state_pos.get(req, comp)
+            state = self._conv_states[req]
+            if comp < cur_end:
+                snap = self._snapshots.get(req, {}).get(comp)
+                if snap is not None:
+                    state = snap
+        xin = torch.cat([state, norm_flat], dim=0)  # [conv_state_len + P, hc*H]
+        w_conv = self.conv1d.weight.view(
+            self.hc_hidden_size, self.conv_kernel
+        )
+        y = torch.zeros(
+            P,
+            self.hc_hidden_size,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        for j in range(self.conv_kernel):
+            off = j * self.dilation
+            y = y + xin[off : off + P] * w_conv[:, j]
+        conv_out = F.silu(y.float()).to(hidden_states.dtype)
+        if self.conv_state_len > 0:
+            self._snapshots[req] = {
+                comp + t: xin[t : t + self.conv_state_len].clone()
+                for t in range(q_len)
+            }
+            idx_keep = (
+                torch.arange(self.conv_state_len, device=hidden_states.device)
+                + q_len
+            )
+            self._conv_states[req] = xin.index_select(0, idx_keep).clone()
+        else:
+            self._snapshots[req] = {}
+        self._state_pos[req] = comp + q_len
+
+        out = torch.zeros(
+            t_total,
+            self.hc_hidden_size,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        out[:P] = gated_value.reshape(P, self.hc_hidden_size) + conv_out
+        return out
 
 
 # ---------------------------------------------------------------------------

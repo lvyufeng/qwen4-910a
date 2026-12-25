@@ -46,6 +46,7 @@ from .core import (
     Qwen4DecoderLayer,
     Qwen4ForCausalLM,
     TPContext,
+    _extend_fixed_rows,
     cfg_get,
 )
 
@@ -162,14 +163,86 @@ class Qwen4MultiTokenPredictor(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hc_count = self.hc_count
         hidden_size = self.hidden_size
+        num_valid_tokens = int(hidden_states.shape[0])
+        pos_cpu = positions.detach().to("cpu").reshape(-1)
+        comp = int(pos_cpu[0].item()) if pos_cpu.numel() > 0 else 0
+        # Draft prefill also runs its single full-attention layer on the prompt
+        # tokens.  Pad it to the same fixed bucket as the target prefill so the
+        # draft QSA/prefill kernels never compile a new shape per prompt length.
+        try:
+            pad_len = int(os.environ.get("QWEN4_910A_PREFILL_PAD", "16"))
+        except ValueError:
+            pad_len = 16
+        fixed_on = os.environ.get("QWEN4_910A_PREFILL_FIXED", "1") not in (
+            "",
+            "0",
+            "false",
+            "False",
+        )
+        use_fixed = (
+            fixed_on
+            and pad_len > 1
+            and num_valid_tokens > 1
+            and num_valid_tokens <= pad_len
+            and (num_valid_tokens > 2 or comp == 0)
+        )
+        pad_mode = ""
+        if use_fixed and num_valid_tokens < pad_len:
+            ids_ext = (
+                _extend_fixed_rows(input_ids.reshape(-1), pad_len)
+                if input_ids is not None
+                else None
+            )
+            pos_ext = _extend_fixed_rows(positions.reshape(-1), pad_len)
+            hidden_ext = _extend_fixed_rows(hidden_states, pad_len)
+            emb_ext = (
+                _extend_fixed_rows(inputs_embeds, pad_len)
+                if inputs_embeds is not None
+                else None
+            )
+            view_ok = (
+                pos_ext is not None
+                and hidden_ext is not None
+                and (input_ids is None or ids_ext is not None)
+                and (inputs_embeds is None or emb_ext is not None)
+            )
+            if view_ok:
+                pad_mode = "view"
+                if input_ids is not None:
+                    input_ids = ids_ext
+                positions = pos_ext
+                hidden_states = hidden_ext
+                if inputs_embeds is not None:
+                    inputs_embeds = emb_ext
+            else:
+                idx = torch.arange(pad_len, device=hidden_states.device)
+                idx = idx.clamp_max(num_valid_tokens - 1)
+                if input_ids is not None:
+                    input_ids = input_ids.reshape(-1).index_select(0, idx)
+                positions = positions.reshape(-1).index_select(0, idx)
+                hidden_states = hidden_states.index_select(0, idx)
+                if inputs_embeds is not None:
+                    inputs_embeds = inputs_embeds.index_select(0, idx)
+                pad_mode = "index_select"
+        if pad_mode:
+            _mtp_debug(
+                f"draft.pad T={num_valid_tokens}->{pad_len} mode={pad_mode}"
+            )
+        num_tokens = int(hidden_states.shape[0])
+        valid_q_len = num_valid_tokens if use_fixed else num_tokens
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("input_ids or inputs_embeds is required")
+            # Padded rows may come from stale slots of the input buffer; keep
+            # the embedding lookup in range (shape is fixed pad_len).
+            if use_fixed:
+                vocab = int(cfg_get(self.config, "vocab_size", 0) or 0)
+                if vocab > 0:
+                    input_ids = input_ids.clamp(0, vocab - 1)
             inputs_embeds = self.embed_tokens(input_ids)
         emb = self.pre_fc_norm_embedding(inputs_embeds)
         emb = F.linear(emb, self.fc_embedding.weight)
 
-        num_tokens = hidden_states.shape[0]
         h = hidden_states.view(num_tokens, hc_count, hidden_size)
         h = self.pre_fc_norm_hidden(h.flatten(-2)).view(
             num_tokens, hc_count, hidden_size
@@ -178,16 +251,12 @@ class Qwen4MultiTokenPredictor(nn.Module):
         h = emb.unsqueeze(-2) + h
         h = h.flatten(-2)
 
-        pos_cpu = positions.detach().to("cpu").reshape(-1)
-        comp = int(pos_cpu[0].item()) if pos_cpu.numel() > 0 else 0
         _mtp_debug(
-            f"draft.forward start T={num_tokens} comp={comp} "
-            f"pos0={int(pos_cpu[0].item()) if pos_cpu.numel() else -1} "
-            f"posN={int(pos_cpu[-1].item()) if pos_cpu.numel() else -1} "
+            f"draft.forward start T={num_valid_tokens} pad={num_tokens} comp={comp} "
             f"hidden={tuple(hidden_states.shape)} pid={os.getpid()}"
         )
         t0 = time.perf_counter()
-        qsl_cpu = [0, int(num_tokens)]
+        qsl_cpu = [0, int(valid_q_len)]
         computed_cpu = [comp]
 
         layer = self.layers[spec_step_idx % self.num_mtp_layers]
@@ -203,8 +272,12 @@ class Qwen4MultiTokenPredictor(nn.Module):
             h, mlp_out, injection
         )
         _mtp_debug(
-            f"draft.forward done T={num_tokens} dt={time.perf_counter()-t0:.2f}s"
+            f"draft.forward done T={num_valid_tokens} pad={num_tokens} "
+            f"dt={time.perf_counter()-t0:.2f}s"
         )
+        # Keep the fixed bucket length when padded so downstream indexing
+        # (last_token_indices over the hidden states) also sees one static
+        # shape; valid rows are the first num_valid_tokens rows.
         return sample_hidden, multi_hidden
 
     def reset_state(self) -> None:

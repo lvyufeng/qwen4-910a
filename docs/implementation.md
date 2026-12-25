@@ -1,6 +1,7 @@
 # Qwen4-35B-A3B on Ascend 910A — 实现与实测
 
-> 2026-12-24（MTP/图捕获更新于 2026-12-25），机器 `ts-87`：8 × Ascend 910A 32GB，755GB host RAM，
+> 2026-12-24（MTP/图捕获更新于 2026-12-25；固定 shape prefill 消除新 prompt 长度首次编译更新于 2026-12-25），
+> 机器 `ts-87`：8 × Ascend 910A 32GB，755GB host RAM，
 > 2 行 × 4 列 HCCS（0-3 / 4-7 各自全互联）。软件栈：CANN 9.2.0（不要用 9.3）、
 > Python 3.12 + torch 2.10.0 + torch_npu 2.10.0.post7、vLLM 0.30.0 + vllm-ascend
 > 0.30.0（`/data/h3fast/rt` venv）、transformers 5.22.2。
@@ -17,14 +18,18 @@ GDN、hc 的 910A kernel；因此本仓库采用：
 
 - **`patches/qwen4_ascend/core.py`**：纯 torch / torch_npu 的 Qwen4-35B-A3B 文本模型
   核心（40 层 = 30 层 GDN + 10 层 QSA，256 专家 top-8 MoE + shared expert，
-  hyper-connection mixer，PLE/Engram ngram 表，TP all-reduce）。
+  hyper-connection mixer，PLE/Engram ngram 表，TP all-reduce）；含固定 shape
+  prefill 路径（GDN/QSA/PLE 统一按 bucket `P=16` 计算，见 3.12）。
 - **`patches/qwen4_ascend/vllm_model.py`**：`Qwen4AscendForCausalLM` adapter，接入
-  vLLM V2 model runner，负责 bucket padding（warmup T=1 与 profile T=16）、输入准备、
+  vLLM V2 model runner，负责 bucket padding（warmup T=1 与 profile T=16；优先用
+  vLLM 输入缓冲区的 zero-copy 扩展 view 固定到 `P=16`，存储不足时回退显式 copy）、输入准备、
   logits 计算，并在 QSA 层注册 dummy `Attention` 以满足 vLLM 的 KV cache/metadata 流程。
 - **`patches/qwen4_ascend/sampling_fallback.py`**：910A 无 Triton 时替换 V2 sampler 的
-  PyTorch fallback，及针对单请求 decode 的 device-side fast path 与 runtime profiling。
+  PyTorch fallback，及针对单请求 decode 的 device-side fast path 与 runtime profiling；
+  单请求 `compute_slot_mappings` 也固定在 bucket 宽度计算，避免按 `T` 编译。
 - **`patches/qwen4_ascend/mtp_model.py`**：MTP draft 模型（1 层 full-attention，
-  与 target 共享 embed / lm_head，加载 `mtp.*` 31 个权重）及 vLLM MTP adapter。
+  与 target 共享 embed / lm_head，加载 `mtp.*` 31 个权重）及 vLLM MTP adapter；
+  draft prefill 同样固定 pad 到 `P=16`，padding 行被 attention mask 屏蔽。
 - **`patches/qwen4_ascend/graph_decode.py` / `graph_decode_spec.py`**：910A 不支持
   ACLGraph/`aclmdlRICaptureBegin`，改用 `aclmdlRIBuildBegin` 手工建图执行
   T=1 decode 图以及 MTP 的 target/draft 固定 T 验证图；含裸 `HcclAllReduce`。
@@ -103,7 +108,9 @@ fast path：
   用扁平 `index_add_` 更新；修复后不再落入 old slow path（修复前约 10ms/step）。
 - `prepare_pos_seq_lens`、`combine_sampled_and_draft_tokens`、
   `post_update_num_computed_tokens`、`gather_block_tables`、`compute_slot_mappings`、
-  `get_num_sampled_and_rejected`：单请求 decode device fast path，均降到 <1.5ms/step。
+  `get_num_sampled_and_rejected`：单请求 decode device fast path，均降到 <1.5ms/step；
+  其中 `compute_slot_mappings` 单请求路径按固定 bucket 宽度计算，避免首次新 prompt
+  长度时按 `T` 编译（见 3.12）。
 - `apply_temperature_torch`：`vllm_ascend` 的 V2 temperature kernel 也是 Triton
   （`temperature != 0/1` 时触发 `bishengir-compile ... Ascend910A` 失败并打挂
   EngineCore）；已补 PyTorch in-place 除法 fallback 并在 `apply_sampling_patches`
@@ -755,8 +762,8 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
     step 约 46→41ms，非流式 25.0–27.2→26.8–28.9 tok/s，
     decode 37.9–38.3→42.8–46.0 tok/s（约 **+15–20%**）。
 - **已知限制**：
-  - 首次新 prompt 长度仍会触发 CANN/TBE 首次编译（与 4.1 同因，与
-    int8 无关；同长度后续请求正常）。
+  - ~~首次新 prompt 长度仍会触发 CANN/TBE 首次编译~~：已在 3.12 通过固定
+    shape prefill 解决（与 int8 无关；同长度后续请求本就正常）。
   - 新 prompt 长度的**首次 prefill** 在打包前仍走 torch W8A8 模拟
     （首次建图后已打包的层走 eager int8 kernel）；建图后 TP4 首次
     prefill 后权重驻留降到 11.92GiB。
@@ -766,14 +773,94 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
   - 当前 int8 只覆盖 MoE 路由专家与 LM head；GDN/QSA/HC/router/shared
     仍为 FP16。
 
+### 3.12 固定 shape prefill：消除新 prompt 长度首次编译（2026-12-25）
+
+**问题**：真 int8 TP4 服务上，同一 prompt 长度第二次请求正常，但每个**新 token
+长度**的首次 prefill 会停顿数十秒（旧代码实测：10/15/43 token 首次分别
+37.7/37.5/49.1 s）。根因是 CANN/TBE 按静态 shape 编译 kernel，而不是模型
+计算本身。
+
+**根因定位（真机 profile + 调用栈）**：
+
+1. target wrapper 原 bucket padding 只 pad 了 `input_ids`/`positions`，
+   GDN / QSA / PLE 内部仍用实际 `q_len` 建 tensor；每个新长度都会编译一套新
+   shape。
+2. vLLM MTP speculator 的 draft prefill 直接以实际 prompt 长度调用 draft
+   QSA，完全绕过了 target bucket；同时 draft 内用 `index_select` 做 padding
+   本身也是按长度 `T` 编译的 kernel（T=8/13 实测该 `index_select` 单独耗时
+   20–24 s）。
+3. target bucket 的显式 copy、MTP hidden-state buffer copy，以及 vLLM
+   `compute_slot_mappings` fallback 中按 `T` 的算子，也会在每个新长度首次执行
+   时触发编译。
+
+**实现**：
+
+- **GDN（`core.py`）**：prefill 固定按 `P=16` 做 projections/conv/递推循环；
+  padding 行设 `decay=1, beta=0`，使状态不变；conv state 用固定长度
+  `index_select` 取最后 `keep` 行；回滚快照与状态只记录有效 `q_len` 行。
+- **QSA（`core.py`）**：q/k/v、attention matmul 固定 `P=16`；KV 在 `comp`
+  处固定写 `P` 行，读取窗口固定为 `need_pad = max(decode_kv_pad, P)`（默认
+  512）；valid query 用 `k_pos <= comp+t` causal mask，padding KV 对有效
+  query 不可见；KV state 容量 `need_pad+P` 并按需扩容。
+- **PLE（`core.py`）**：host 侧 ngram id 在 CPU pad 到 `P` 行，`embed_ids` 与
+  TP all-reduce 固定 `[P, embed_dim]`；conv 固定 `P` 行，state 用固定 index
+  gather；`_ngram_ctx` 只用有效 token 更新。
+- **target / draft 输入 padding**：新增 `_extend_fixed_rows`，把 vLLM 持久
+  输入缓冲区（`input_buffers.input_ids[:T]`、`hidden_states[:T]` 等）的剩余
+  storage 直接 view 成 `P` 行（zero-copy），避免任何 shape=`T` 的 copy/
+  gather；storage 不足时才回退显式 copy/index_select。target/draft 都以固定
+  宽度 `P=16` 做 vocab clamp、forward 和输出；draft 返回 bucket 宽度行，下游
+  `last_token_indices` gather 也固定 shape。
+- **hidden buffer / slot mapping**：MTP hidden-state buffer 直接 copy 整个
+  bucket 的 `P` 行（固定 shape）；`sampling_fallback.compute_slot_mappings_torch`
+  单请求路径按 `slot_mappings` 固定宽度 `P` 计算，padding 位置置
+  `PAD_SLOT_ID`。
+- **开关**：`QWEN4_910A_PREFILL_FIXED` 默认 `1`（`=0` 完全回退旧动态长度
+  路径）；`QWEN4_910A_PREFILL_PAD` 默认 `16`；`QWEN4_910A_PREFILL_DEBUG=1`
+  输出固定路径命中日志。
+
+**CPU 数值验证**（`tests/test_prefill_fixed.py`、`tests/test_core.py`）：
+
+- cold `q_len=2/3/5/8/12/15/16` 固定路径 vs legacy 动态路径最大误差
+  **1.19e-7**（tol 2e-4）；
+- chunked `16+9+5` 最大误差 **0.0**；固定 prefill 后 decode 一步误差
+  **1.19e-7**；`_extend_fixed_rows` 视图/越界回退测试 PASS；
+- `test_core.py` PASS，worst diff **2.38e-7**。
+
+**真机实测（TP4，4 卡，真 int8 MoE + LM head，MTP k=1，greedy，
+`--max-num-batched-tokens 16`，clean 启动）**：
+
+| prompt tokens | 旧实现首次请求 | 新实现首次请求 | 新实现重复请求 |
+|---|---|---|---|
+| 1 (`Hi`) | 3.54 s | **2.35 s**（仅首次；重复 0.49 s） | 0.49 s |
+| 5 (`The capital of France is`) | 0.60 s | **0.69 s** | 0.51 s |
+| 10 (short) | 37.73 s | **1.28 s** | 0.50 s |
+| 15 (medium) | 37.53 s | **1.29 s** | 0.49 s |
+| 26 (long，chunk 16+10) | 14.19 s | **1.19 s** | 0.98–1.05 s |
+| 43 (xlong，chunk 16+16+11) | 49.12 s | **3.78 s** | 1.55 s |
+
+- 服务启动后**首个请求**仍是 **59.6 s**：这是 MTP target/draft 固定 T 图的
+  手工 `aclmdlRI` 建图开销（与 prefill 编译无关，单独一次性成本）。
+- 新出现的未见长度（T=12/14）首次 1.5 s、重复 0.5 s；1-token prompt 首次
+  2.35 s 来自 draft T=1 旧路径未预热，之后 0.49 s。
+- 6 个基线 prompt 的 greedy 首 token 与旧实现完全一致（`','`、`' Paris'`、
+  `'\n'`、`' These'`、`' Since'`、`' They'`）；长续写连贯，例如
+  `"The capital of France is"` → `" Paris. The capital of Germany is Berlin.
+  The capital of Italy is Rome. ..."`，43-token chunked prompt 16 token 续写
+  `" They noticed that the model sometimes gave confident answers that were
+  wrong, and they wanted"`。
+- 代价：稳态下短 prompt 也按 `P=16` 计算，暖请求约 0.5–0.7 s（旧实现同长度
+  暖请求约 0.4–0.6 s）；用少量额外算力换取不再出现数十秒级首次编译停顿。
+
 ## 4. 已知限制与后续方向
 
-1. **新 prompt 长度会触发首次编译**：当前 bucket 只固定了 MoE/HC 的 T（16），
-   GDN/QSA/PLE 内部仍按实际 `q_len` 建图。不同 token 长度的 prompt 首次请求
-   在 TP4 上可能停顿数秒到数十秒（编译并行在 4 rank）；相同长度后续请求正常。
-   这是 CANN/TBE 静态 shape 编译导致，不是模型计算本身。后续可将 prefill 的 GDN/PLE/QSA
-   内部分支统一 padding 到 bucket（需处理 GDN 状态不被 padding token 更新、QSA 只写有效
-   KV、PLE ngram 不越界）或预编译常见 prompt 长度。
+1. **新 prompt 长度首次编译：已解决（2026-12-25，见 3.12）**：GDN/QSA/PLE
+   prefill、MTP draft prefill、target hidden copy 与 `compute_slot_mappings`
+   全部固定到 bucket `P=16`，并用 zero-copy view 消除按 `T` 的 copy/gather。
+   新长度首次请求从 14–49 s 降到约 1.2–3.8 s（43 token 为 3 个 chunk），
+   MTP 建图仍为服务首个请求约 59.6 s；1-token prompt 首次约 2.35 s
+   （draft T=1 旧路径，未预热）后恢复 0.49 s。多请求并发
+   （`MAX_NUM_SEQS>1`）与 `q_len>16` 的单个 chunk 仍走 legacy 路径，尚未系统验证。
 2. **QSA decode 固定窗口**：默认按 `max_model_len` 取 2 的幂（512 配置→512）；
    增大 `max_model_len`（如 32k）会使 pad=32768，QSA 状态显存与 decode attention 计算增加，
    建议后续实现分批 pad/稀疏读取，而不是一次性 32768。

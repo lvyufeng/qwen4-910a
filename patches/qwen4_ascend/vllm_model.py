@@ -31,6 +31,7 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from .core import (
     Qwen4ForCausalLM as CoreQwen4ForCausalLM,
     TPContext,
+    _extend_fixed_rows,
     cfg_get,
 )
 from .ngram_state import (
@@ -493,27 +494,56 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
                     num_bucketed = b
                     break
             if num_bucketed > num_tokens:
-                buf = self._bucket_buffers.get(num_bucketed)
-                if buf is None:
-                    buf = (
-                        torch.zeros(
-                            num_bucketed,
-                            dtype=input_ids.dtype,
-                            device=input_ids.device,
-                        ),
-                        torch.zeros(
-                            num_bucketed,
-                            dtype=positions.dtype,
-                            device=positions.device,
-                        ),
-                    )
-                    self._bucket_buffers[num_bucketed] = buf
-                ids_b, pos_b = buf
-                ids_b[:num_tokens].copy_(input_ids)
-                pos_b[:num_tokens].copy_(positions)
+                # Prefer a zero-copy view into vLLM's input buffers: the rows
+                # past num_tokens are in-bounds padding that every fixed
+                # prefill layer masks out.  A shape-num_tokens copy here would
+                # otherwise compile a new copy kernel per prompt length.
+                ids_ext = _extend_fixed_rows(input_ids.reshape(-1), num_bucketed)
+                pos_ext = _extend_fixed_rows(
+                    positions.reshape(-1), num_bucketed
+                )
                 kwargs = dict(kwargs)
-                kwargs["input_ids"] = ids_b
-                kwargs["positions"] = pos_b
+                if ids_ext is not None and pos_ext is not None:
+                    kwargs["input_ids"] = ids_ext
+                    kwargs["positions"] = pos_ext
+                else:
+                    buf = self._bucket_buffers.get(num_bucketed)
+                    if buf is None:
+                        buf = (
+                            torch.zeros(
+                                num_bucketed,
+                                dtype=input_ids.dtype,
+                                device=input_ids.device,
+                            ),
+                            torch.zeros(
+                                num_bucketed,
+                                dtype=positions.dtype,
+                                device=positions.device,
+                            ),
+                        )
+                        self._bucket_buffers[num_bucketed] = buf
+                    ids_b, pos_b = buf
+                    ids_b.zero_()
+                    pos_b.zero_()
+                    ids_b[:num_tokens].copy_(input_ids)
+                    pos_b[:num_tokens].copy_(positions)
+                    kwargs["input_ids"] = ids_b
+                    kwargs["positions"] = pos_b
+        if (
+            self._bucket_enabled
+            and num_tokens > 1
+            and num_bucketed > 1
+            and input_ids is not None
+            and kwargs.get("input_ids") is not None
+            and int(kwargs.get("input_ids").shape[0]) == num_bucketed
+        ):
+            # The bucket rows can come from stale input-buffer slots; clamp to
+            # the vocabulary once at the static bucket width so the embedding
+            # lookup is safe and no real token is altered.
+            vocab = int(getattr(self, "vocab_size", 0) or 0)
+            if vocab > 0:
+                kwargs = dict(kwargs)
+                kwargs["input_ids"] = kwargs["input_ids"].clamp(0, vocab - 1)
         if debug:
             from vllm.logger import logger as vllm_logger
 
@@ -548,8 +578,10 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
         if self._mtp_hidden_buffer is not None:
             multi = getattr(self.model, "_last_multi_hidden", None)
             if multi is not None:
+                # Copy the full (bucket-padded) multi-stream hidden state, not
+                # just the valid prompt rows: a copy shaped by num_tokens
+                # would compile a fresh kernel for every new prompt length.
                 rows = min(
-                    int(out.shape[0]),
                     int(multi.shape[0]),
                     int(self._mtp_hidden_buffer.shape[0]),
                 )

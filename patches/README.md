@@ -8,9 +8,9 @@
 
 | 文件 | 内容 |
 |---|---|
-| `qwen4_ascend/core.py` | Qwen4 文本核心：30 层 GDN + 10 层 QSA、256 专家 top-8 MoE + shared expert、GatedResidual HC mixer、PLE/Engram host 表、TP all-reduce；含 QSA decode 固定 KV pad、int8 路由专家（`QWEN4_910A_EXPERTS_INT8=weight/w8a8`） |
-| `qwen4_ascend/vllm_model.py` | `Qwen4AscendForCausalLM`：接入 vLLM V2 runner，bucket padding（warmup T=1 / profile T=16）、`prepare_inputs` / `compute_logits`、dummy `Attention` 注册、把 `max_model_len` 传给 QSA decode pad |
-| `qwen4_ascend/mtp_model.py` | MTP draft 模型（1 层 full-attention，共享 target embed/lm_head，加载 `mtp.*` 权重）及 `Qwen4AscendMTP` adapter |
+| `qwen4_ascend/core.py` | Qwen4 文本核心：30 层 GDN + 10 层 QSA、256 专家 top-8 MoE + shared expert、GatedResidual HC mixer、PLE/Engram host 表、TP all-reduce；含固定 shape prefill（GDN/QSA/PLE 统一 bucket `P=16`）、QSA decode 固定 KV pad、int8 路由专家（`QWEN4_910A_EXPERTS_INT8=weight/w8a8`） |
+| `qwen4_ascend/vllm_model.py` | `Qwen4AscendForCausalLM`：接入 vLLM V2 runner，bucket padding（warmup T=1 / profile T=16；zero-copy 扩展 view 固定 `P=16`，超界回退 copy）、`prepare_inputs` / `compute_logits`、dummy `Attention` 注册、把 `max_model_len` 传给 QSA decode pad |
+| `qwen4_ascend/mtp_model.py` | MTP draft 模型（1 层 full-attention，共享 target embed/lm_head，加载 `mtp.*` 权重）及 `Qwen4AscendMTP` adapter；draft prefill 也固定 pad 到 `P=16` |
 | `qwen4_ascend/graph_decode.py` | 手工 `aclmdlRIBuildBegin`/`aclmdlRIBindStream`/`aclmdlRIExecuteAsync` 图执行器、裸 `HcclAllReduce`（T=1 decode 图） |
 | `qwen4_ascend/graph_decode_spec.py` | MTP target 固定 `T=k+1` 验证图（GDN/PLE 回滚快照）与 draft 固定 T 图（k=2 时 T=3/T=1 共享 KV） |
 | `qwen4_ascend/fa910a.py` | TBE/TIK QSA flash attention 内核加载、masked/unmasked launch、静态 slot 管理、task-queue 冲刷 |
@@ -20,7 +20,7 @@
 | `qwen4_ascend/int8_lm_head.py` | 真 int8 LM head：fp16 权重分块量化打包并释放、`compute_logits` 调用 `qwen4_int8_prep_m`/`qwen4_int8_lm_head` |
 | `qwen4_ascend/fused/` | AscendC 源码（`gdn_front_kernel.cpp`、`gdn_recurrent_kernel.cpp`、`hc_combine_norm_kernel.cpp`、`hc_gate_mean_kernel.cpp`、`moe_gate_up_kernel.cpp`、`moe_down_kernel.cpp`、`int8_prep_kernel.cpp`、`int8_moe_gate_up_kernel.cpp`、`int8_moe_down_kernel.cpp`、`int8_prep_m_kernel.cpp`、`int8_lm_head_kernel.cpp`，dav-c100）、C launcher（`qwen4_fused_lib.c`）、`Makefile`、预编译 `.o` 与 `libqwen4_fused.so` |
 | `qwen4_ascend/ngram_state.py` | 投机解码 host 侧 accepted-token 历史与 PLE ngram context |
-| `qwen4_ascend/sampling_fallback.py` | V2 sampler 的 PyTorch fallback：`gumbel_sample`（greedy device fast path + 确定性 CPU Gumbel 非 greedy）、`apply_temperature`、`post_update`、`gather_block_tables`、`compute_slot_mappings`、`prepare_pos_seq_lens` 等，及 `[qwen4-rt]` profiling 包装 |
+| `qwen4_ascend/sampling_fallback.py` | V2 sampler 的 PyTorch fallback：`gumbel_sample`（greedy device fast path + 确定性 CPU Gumbel 非 greedy）、`apply_temperature`、`post_update`、`gather_block_tables`、`compute_slot_mappings`（单请求固定 bucket 宽度）、`prepare_pos_seq_lens` 等，及 `[qwen4-rt]` profiling 包装 |
 | `qwen4_ascend/__init__.py` | 包入口 |
 
 ## 安装
@@ -129,6 +129,23 @@ python scripts/install_qwen4_vllm.py
 
 未来若 CANN/驱动提供 910A int8 Cube 算子，可在 `Qwen4MoE` 中把反量化后的
 `torch.bmm` 替换为 int8 GEMM + int32 累加，复用现有量化存储/加载。
+
+## 固定 shape prefill（消除新 prompt 长度首次编译）
+
+- prefill 时 target 的 GDN / QSA / PLE、MTP draft 的 QSA，以及 target/draft
+  输入 padding 全部固定到 bucket `P=16`：GDN padding 行衰减 1/更新 0 且只保留
+  有效 token 的 conv/递推状态；QSA 固定写 `P` 行 KV 并用 causal mask 屏蔽
+  padding；PLE ngram 表只对有效 token 更新 host context。
+- `core.py::_extend_fixed_rows` 利用 vLLM 持久输入缓冲区剩余 storage 做
+  zero-copy `as_strided` 扩展 view，避免按 prompt 长度 `T` 编译 copy/gather
+  kernel；只有 storage 不足时才回退显式 copy/index_select。
+- 开关：`QWEN4_910A_PREFILL_FIXED`（默认 `1`，`=0` 回退旧动态长度路径）、
+  `QWEN4_910A_PREFILL_PAD`（默认 `16`）、`QWEN4_910A_PREFILL_DEBUG=1`
+  （打印固定路径命中日志）。
+- CPU 数值对拍：`python tests/test_prefill_fixed.py`（tiny 模型，cold
+  q_len=2..16 / chunked 16+9+5 / prefill 后 decode / 扩展 view），最大误差
+  ≤1.19e-7；真机 TP4 实测 10/15/43 token 首次 prefill 从 37.7/37.5/49.1 s
+  降到 1.28/1.29/3.78 s（服务首个请求约 59.6 s 为 MTP 建图，一次性）。
 
 ## 备注
 

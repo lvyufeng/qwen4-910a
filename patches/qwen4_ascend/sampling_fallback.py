@@ -892,12 +892,38 @@ def compute_slot_mappings_torch(
         idx = idx_mapping[:1].to(torch.long)
         qsl = query_start_loc.to(torch.long)
         T = num_tokens_padded
-        pos = positions[:T].to(torch.long)
-        t = torch.arange(T, device=slot_mappings.device)
+        P = slot_mappings.shape[1]
+        # Keep every elementwise/index kernel at the static bucket width P.
+        # ``positions`` is normally a slice of a max-num-tokens buffer, so the
+        # remaining rows can be viewed in-place as padding (inactive slots).
+        pos_view = None
+        try:
+            pos_flat = positions.reshape(-1)
+            if int(pos_flat.shape[0]) >= P:
+                pos_view = pos_flat[:P]
+            else:
+                storage = pos_flat.untyped_storage()
+                if storage is not None:
+                    es = int(pos_flat.element_size())
+                    stride0 = int(pos_flat.stride(0))
+                    base = int(pos_flat.storage_offset())
+                    needed = base + (P - 1) * stride0 + 1
+                    if needed * es <= int(storage.nbytes()):
+                        pos_view = pos_flat.as_strided(
+                            (P,), pos_flat.stride(), pos_flat.storage_offset()
+                        )
+        except Exception:
+            pos_view = None
+        if pos_view is not None:
+            pos = pos_view.to(torch.long)
+        else:
+            pos = torch.zeros(P, dtype=torch.long, device=slot_mappings.device)
+            pos[:T].copy_(positions[:T].to(torch.long))
+        t = torch.arange(P, device=slot_mappings.device)
         active = (t >= qsl[0]) & (t < qsl[1]) & (idx[0] >= 0)
         safe_pos = torch.where(active, pos, torch.zeros_like(pos))
         pad_id = torch.full(
-            (T,), PAD_SLOT_ID, dtype=slot_mappings.dtype, device=slot_mappings.device
+            (P,), PAD_SLOT_ID, dtype=slot_mappings.dtype, device=slot_mappings.device
         )
         for g in range(self.num_kv_cache_groups):
             mapping_enabled = bool(self._slot_mapping_enabled[g])
@@ -916,9 +942,7 @@ def compute_slot_mappings_torch(
                 vals = torch.where(active, slot_ids, pad_id)
             else:
                 vals = pad_id
-            slot_mappings[g, :T].copy_(vals)
-            if T < slot_mappings.shape[1]:
-                slot_mappings[g, T:].fill_(PAD_SLOT_ID)
+            slot_mappings[g, :P].copy_(vals)
         return slot_mappings[:, :T]
     idx = [int(v) for v in idx_mapping.detach().cpu().tolist()]
     qsl = [int(v) for v in query_start_loc.detach().cpu().tolist()]

@@ -4,7 +4,7 @@
 **Qwen4-35B-A3B** 的 vLLM-Ascend 0.30 回移、纯 torch/torch_npu 模型核心、
 采样 fallback、int8 路由专家与部署脚本。
 
-> **状态：已跑通并完成真机实测（2026-12-24，MTP/图捕获、TBE FA、AscendC 融合 GDN/HC/MoE、真 int8 MMAD.s8 MoE + LM head 更新于 2026-12-25）。**
+> **状态：已跑通并完成真机实测（2026-12-24，MTP/图捕获、TBE FA、AscendC 融合 GDN/HC/MoE、真 int8 MMAD.s8 MoE + LM head、固定 shape prefill 更新于 2026-12-25）。**
 > FP16 TP8、FP16 TP4×2、int8 路由专家 TP4×2、MTP 投机解码 + 手工
 > `aclmdlRI` 图捕获、TBE/TIK masked flash attention、AscendC 融合 GDN、HC 与 MoE
 > 递推 kernel 均已在真机验证；
@@ -72,6 +72,15 @@
   **42.8–46.0 tok/s**、单步 p50 **40.7–41.1 ms**。逻辑 int8 权重在
   打包后释放，权重显存保持 **11.92 GiB TP4**；内核对拍 cos≥0.9999，
   LM head int8 0.81ms vs fp16 3.43ms。
+- **固定 shape prefill（2026-12-25）**：把 target 的 GDN/QSA/PLE、MTP draft
+  prefill、hidden-state copy 与 vLLM `compute_slot_mappings` 单请求路径全部固定到
+  bucket `P=16`，并用输入缓冲区 zero-copy 扩展 view 消除按 prompt 长度 `T`
+  编译的 copy/gather。TP4 真 int8 实测：10/15/43 token 新长度首次请求
+  **37.73/37.53/49.12 s → 1.28/1.29/3.78 s**（43 token 为 3 个 chunk），
+  重复请求 0.5–1.6 s；未见长度 T=12/14 首次约 1.5 s、重复 0.5 s；6 个基线
+  prompt 的 greedy 首 token 与旧实现完全一致。服务启动后首个请求仍需
+  **约 59.6 s**（MTP target/draft 手工图捕获，一次性，与 prefill 编译无关）；
+  `QWEN4_910A_PREFILL_FIXED=0` 可回退旧路径。详见 3.12 节。
 - **2D Full Mesh**：8 卡是 2 行 × 4 列；TP4×2 让每个副本占一行 4 卡（0-3 / 4-7），
   all-reduce 留在行内 HCCS，跨行只做 DP。
 - **性能（旧基线，非 MTP，greedy 流式）**：
@@ -219,8 +228,10 @@ qwen4-910a/
 
 ## 已知限制（摘要）
 
-- **新 prompt token 长度首次请求会触发 CANN 算子编译**：同一长度后续请求正常；
-  不同长度首次可能停顿数秒到数十秒（TP4 并行编译；TP8 约 20–45s）。
+- **固定 shape prefill 已消除按 prompt 长度首次编译**（2026-12-25）：新长度首次
+  请求约 1.2–3.8 s（不再是 14–49 s），重复请求 0.5–1.6 s；仍在的是一次性成本：
+  MTP target/draft 手工图捕获使服务首个请求约 59.6 s（TP4 真 int8 实测），
+  1-token prompt 首次约 2.35 s（draft T=1 旧路径未预热）后恢复 0.49 s。
 - **greedy 近 tie 非确定性**：fp16/NPU 归约顺序导致 top1/top2 接近时输出可能不同，
   但均连贯；非 greedy 采样已按 `(seed, pos)` 确定性实现，TP rank 间一致。
 - **logprobs 请求**仍会触发 Triton logprob kernel 编译失败（910A 无 Triton 后端），
@@ -229,7 +240,7 @@ qwen4-910a/
   增大上下文长度需评估 QSA 状态显存与 decode attention 开销。
 - **手工图捕获而非 ACLGraph**：910A 驱动/固件下 `aclmdlRICaptureBegin` /
   `torch.npu.NPUGraph` 均失败；已改为 `aclmdlRIBuildBegin` 手工建图（见上）。
-  首次请求建图+新 shape 编译约 99 s（启用 TBE FA）/ 86–89 s（关闭 FA）；
+  首次请求建图+编译约 59.6 s（TP4 真 int8 实测；早期 TP8 FP16 约 86–99 s）；
   图按固定 batch/长度特化。
 - **`MAX_NUM_SEQS=1`** 为当前基线；多并发请求未做系统优化。
 - **MTP 下的 greedy 分叉**：MTP + 图路径下，同一 prompt 重复运行仍可能输出
