@@ -15,8 +15,8 @@
 | `qwen4_ascend/graph_decode_spec.py` | MTP target 固定 `T=k+1` 验证图（GDN/PLE 回滚快照）与 draft 固定 T 图（k=2 时 T=3/T=1 共享 KV） |
 | `qwen4_ascend/fa910a.py` | TBE/TIK QSA flash attention 内核加载、masked/unmasked launch、静态 slot 管理、task-queue 冲刷 |
 | `qwen4_ascend/fa910a/` | C launcher（`qwen4_fa_lib.c`，`rtKernelLaunchWithFlagV2` + `rtArgsEx_t`）、`Makefile`、`build_kernel.py`、预编译 H=2/H=4 masked 内核（`.o/.json`）与 `libqwen4_fa.so` |
-| `qwen4_ascend/fused_gdn.py` | AscendC 融合 GDN 前端/递推 kernel 加载、launch slot 管理与 task-queue 冲刷 |
-| `qwen4_ascend/fused/` | AscendC 源码（`gdn_front_kernel.cpp`、`gdn_recurrent_kernel.cpp`，dav-c100）、C launcher（`qwen4_fused_lib.c`）、`Makefile`、预编译 `qwen4_gdn_front.o`/`qwen4_gdn_recurrent.o` 与 `libqwen4_fused.so` |
+| `qwen4_ascend/fused_gdn.py` | AscendC 融合 GDN/HC kernel 加载、launch slot 管理与 task-queue 冲刷 |
+| `qwen4_ascend/fused/` | AscendC 源码（`gdn_front_kernel.cpp`、`gdn_recurrent_kernel.cpp`、`hc_combine_norm_kernel.cpp`、`hc_gate_mean_kernel.cpp`，dav-c100）、C launcher（`qwen4_fused_lib.c`）、`Makefile`、预编译 `.o` 与 `libqwen4_fused.so` |
 | `qwen4_ascend/ngram_state.py` | 投机解码 host 侧 accepted-token 历史与 PLE ngram context |
 | `qwen4_ascend/sampling_fallback.py` | V2 sampler 的 PyTorch fallback：`gumbel_sample`（greedy device fast path + 确定性 CPU Gumbel 非 greedy）、`apply_temperature`、`post_update`、`gather_block_tables`、`compute_slot_mappings`、`prepare_pos_seq_lens` 等，及 `[qwen4-rt]` profiling 包装 |
 | `qwen4_ascend/__init__.py` | 包入口 |
@@ -79,6 +79,21 @@ python scripts/install_qwen4_vllm.py
   `QWEN4_FUSED_GDN_FRONT=0` 仅关闭前端 kernel（保留递推融合）；
   `QWEN4_FUSED_GDN_BLOCKS` 可覆盖递推 launch block 数上限。
 
+## AscendC 融合 HC mixer
+
+- `fused/hc_combine_norm_kernel.cpp`：`qwen4_hc_combine_norm` 融合
+  combine（`hidden + prev_block * sigmoid(prev_inj/HC)*2`）与分组 Gemma
+  RMSNorm；每 block 处理一个 `(token, hc_group)` 的 2048 维，支持
+  mode 1（combine+norm）和 mode 0（仅 norm，用于 layer 0/PLE 的 `mix`）。
+- `fused/hc_gate_mean_kernel.cpp`：`qwen4_hc_gate_mean` 融合
+  `mean_h(sigmoid(gate_h)*xn_h)`，每 block 处理 256 个 hidden×4 head。
+- 40 层每层 2 个 mixer 加 final mixer 共 81 次/step，每次 2 个 raw
+  launch；`libqwen4_fused.so` 的 `FUSED_SLOT_MAX` 提升到 512。
+  target 图 torch op 数 **4912→3610**，target 执行约 27→约 26.5 ms；
+  端到端非流式约 26.6 tok/s、decode 段约 37.3 tok/s。
+- 数值自检：`python scripts/test_fused_hc.py`（需要 NPU）。
+- 环境变量 `QWEN4_FUSED_HC=0` 关闭 HC 融合（回退 torch）。
+
 ## W8A8 说明
 
 本机 910A + CANN 9.2 实测不支持 ACLNN int8 matmul（详见
@@ -108,5 +123,6 @@ python scripts/install_qwen4_vllm.py
 - TBE FA 默认在 target QSA 图内开启（若 `fa910a/` 资产齐全）；`QWEN4_FA910A=0` 回退。
 - AscendC 融合 GDN（前端+递推）默认在 target GDN 图内开启；
   `QWEN4_FUSED_GDN=0` 回退，`QWEN4_FUSED_GDN_FRONT=0` 仅关闭前端。
+- AscendC 融合 HC mixer 默认开启，`QWEN4_FUSED_HC=0` 回退。
   性能、正确性边界（含 greedy 分支非确定性）与 100 tok/s 目标差距见
   `docs/implementation.md` 3.6–3.8 节。

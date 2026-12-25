@@ -27,7 +27,9 @@ FUSED_KERNEL_DIR = os.environ.get(
 )
 GDN_REC_KERNEL = "qwen4_gdn_recurrent"
 GDN_FRONT_KERNEL = "qwen4_gdn_front"
-FUSED_SLOT_MAX = 127
+HC_COMBINE_KERNEL = "qwen4_hc_combine_norm"
+HC_GATE_KERNEL = "qwen4_hc_gate_mean"
+FUSED_SLOT_MAX = 511
 
 
 class FusedGdnUnavailable(RuntimeError):
@@ -80,6 +82,20 @@ class FusedGdn:
             ctypes.c_int,
         ] + [ctypes.c_void_p] * 14 + [ctypes.c_void_p]
         self._lib.qwen4_gdn_front_launch.restype = ctypes.c_int
+        self._lib.qwen4_hc_combine_norm_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ] + [ctypes.c_void_p] * 7 + [ctypes.c_void_p]
+        self._lib.qwen4_hc_combine_norm_launch.restype = ctypes.c_int
+        self._lib.qwen4_hc_gate_mean_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ] + [ctypes.c_void_p] * 4 + [ctypes.c_void_p]
+        self._lib.qwen4_hc_gate_mean_launch.restype = ctypes.c_int
         rc = self._lib.qwen4_fused_init(0)
         if rc != 0:
             raise FusedGdnUnavailable(f"qwen4_fused_init failed: {rc}")
@@ -103,9 +119,30 @@ class FusedGdn:
                 self._front_hdl = fhdl
         self._next_slot = 1
 
+        self._hc_combine_hdl = None
+        self._hc_combine_name = HC_COMBINE_KERNEL.encode()
+        self._hc_gate_hdl = None
+        self._hc_gate_name = HC_GATE_KERNEL.encode()
+        hc_obj = os.path.join(FUSED_KERNEL_DIR, HC_COMBINE_KERNEL + ".o")
+        if os.path.exists(hc_obj):
+            h = self._lib.qwen4_fused_register(hc_obj.encode(), self._hc_combine_name)
+            if h:
+                self._hc_combine_hdl = h
+        hc_obj = os.path.join(FUSED_KERNEL_DIR, HC_GATE_KERNEL + ".o")
+        if os.path.exists(hc_obj):
+            h = self._lib.qwen4_fused_register(hc_obj.encode(), self._hc_gate_name)
+            if h:
+                self._hc_gate_hdl = h
+
     @property
     def has_front(self) -> bool:
         return self._front_hdl is not None
+
+    @property
+    def has_hc(self) -> bool:
+        return (
+            self._hc_combine_hdl is not None and self._hc_gate_hdl is not None
+        )
 
     def alloc_slots(self, count: int) -> list[int]:
         start = self._next_slot
@@ -197,6 +234,70 @@ class FusedGdn:
         if rc != 0:
             raise RuntimeError(
                 f"qwen4_gdn_front_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+    def launch_hc_combine_norm(
+        self,
+        slot: int,
+        blocks: int,
+        hidden_ptr: int,
+        prev_block_ptr: int,
+        prev_inj_ptr: int,
+        scale_ptr: int,
+        combined_ptr: int,
+        xn_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._hc_combine_hdl is None:
+            raise RuntimeError("qwen4_hc_combine_norm kernel is not loaded")
+        rc = self._lib.qwen4_hc_combine_norm_launch(
+            ctypes.c_void_p(self._hc_combine_hdl),
+            self._hc_combine_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(hidden_ptr),
+            ctypes.c_void_p(prev_block_ptr),
+            ctypes.c_void_p(prev_inj_ptr),
+            ctypes.c_void_p(scale_ptr),
+            ctypes.c_void_p(combined_ptr),
+            ctypes.c_void_p(xn_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_hc_combine_norm_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+    def launch_hc_gate_mean(
+        self,
+        slot: int,
+        blocks: int,
+        gate_ptr: int,
+        xn_ptr: int,
+        out_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._hc_gate_hdl is None:
+            raise RuntimeError("qwen4_hc_gate_mean kernel is not loaded")
+        rc = self._lib.qwen4_hc_gate_mean_launch(
+            ctypes.c_void_p(self._hc_gate_hdl),
+            self._hc_gate_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(gate_ptr),
+            ctypes.c_void_p(xn_ptr),
+            ctypes.c_void_p(out_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_hc_gate_mean_launch(slot={slot}, blocks={blocks}) "
                 f"failed: {rc}"
             )
 

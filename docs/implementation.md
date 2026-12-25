@@ -522,6 +522,61 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
   重建方式：在 910A 机器上执行
   `cd patches/qwen4_ascend/fused && make`（同时编译 `.so` 和 `.o`）。
 
+### 3.9 AscendC 融合 HC mixer（2026-12-25）
+
+- **动机**：`GatedResidual`（HyperConnection）每个 decoder 层有 attn/mlp
+  两个 mixer，加上最终 mixer 共 81 次/step。每次 mixer 包含两个小线性
+  （down+inject `[T,8192]×[260,8192]^T`、up `[T,256]×[8192,256]^T`）和
+  约 11 个逐元素/规约 torch op（combine 的 sigmoid/乘加、分组 Gemma
+  RMSNorm、`lora/4 + silu`、`sigmoid(gate)*xn` 与 mean）。2000 多个
+  elementwise torch op 的逐 op launch/调度开销是 target 图的重要部分。
+- **内核实现**（`fused/hc_combine_norm_kernel.cpp`、
+  `fused/hc_gate_mean_kernel.cpp`，dav-c100）：
+  1. `qwen4_hc_combine_norm`：`T*HC=8` 个 block，每个 block 处理一个
+     `(token, hc_group)` 的 2048 个元素。mode 1 计算
+     `inj=sigmoid(prev_inj/HC)*2`、`combined=hidden+prev_block*inj`，再对
+     `combined` 做分组 RMSNorm（`1+weight` fp16 scale）；mode 0 跳过
+     combine（用于 layer 0 与 PLE 层的 `mix()`，此时 `hidden` 已是
+     combined）。RMSNorm 用 2048→64 的对折向量加法 + 一次
+     `WholeReduceSum` 求平方和，结果与 torch fp16 舍入链对齐。
+  2. `qwen4_hc_gate_mean`：`T*(H/256)=16` 个 block，每块处理 256 个
+     hidden 元素×4 个 HC head，计算
+     `mean_h(sigmoid(gate_h)*xn_h)`；sigmoid 与乘积都按 fp16 舍入后
+     在 fp32 中累加。
+  - 两个线性仍走 torch `F.linear`；`lora/4 + silu` 也保留 torch（后续可再
+    融合）。`injection` 是 `down_and_inject.split` 得到的非连续 view
+    （stride 260），送入 kernel 前做一次 16B `.contiguous()`。
+  - 81 个 mixer 各占 2 个 raw-launch slot（combine 与 gate），launcher
+    的 `FUSED_SLOT_MAX` 从 128 提高到 512；`QWEN4_FUSED_HC=0` 可单独关闭。
+  - 与 GDN 不同，HC 中间输出（`combined`/`xn`/`block_input`/`inj_c`）
+    在 capture 时动态分配，因此统一由 runner 的 `_fused_hc_buffers`
+    持有到图生命周期结束（`KeepOutputs` 只跟踪 torch dispatch 的输出，
+    不会跟踪 raw kernel 写入的张量）。
+- **数值验证**：`scripts/test_fused_hc.py`（T=2, HC=4, H=2048）：
+  `combined` 误差 0，`xn` 最大 9.77e-4（≈1 个 fp16 ulp），mode 0
+  `norm_only` 0，`gate_mean` 3.05e-5；`aclmdlRI` capture+replay 下误差
+  完全一致。真机 81 个 mixer 全部启用（`mixers=81`），首次请求与 32 token
+  生成输出连贯，MTP 多步回滚正常。
+- **实测性能（TP8，FP16，greedy，单请求）**：
+  - target 图 torch op 数从 **4912 降到 3610**（-1302 个 elementwise/
+    view op；两个 HC raw launch 不计入 torch op）；all-reduce 仍为 81。
+  - target 图执行（`/tmp/qwen4_profile_on`）从 GDN 融合后的
+    **26.8–27.4 ms** 降到 **26.2–26.8 ms**（约 -0.6 ms/step；7 个稳定
+    样本 26.68/26.22/26.38/26.64/26.41/26.26/26.80 ms，首步含冷开销
+    44.1 ms）。
+  - 32 token 端到端（`usage.completion_tokens` 口径）：非流式
+    **25.9–27.2 tok/s**（5 次 26.73/27.06/27.15/25.88/26.35，平均约
+    26.6），相比仅 GDN 融合的 24.0–25.4（平均 24.9）提升约 7%；流式暖
+    TTFT **0.357–0.384 s**，decode 段 **37.0–37.5 tok/s**（3 次
+    37.46/37.38/36.96，平均约 37.3），相比 32.6–36.7（平均 34.4）提升
+    约 8%。本次 3 个流式样本 MTP acceptance 均为 18 chunks，分支一
+    致，端到端提升比仅 GDN 融合时更明显。
+- **当前剩余热点**：HC 两个线性（`F.linear` 260×8192 与 8192×256；
+  每 mixer 约 4.2 MB×2 权重读取）、GDN 的 `rmsnorm_gated`/`out_proj`、
+  40 层 MoE 路由专家（`index_select`+`bmm`，约 0.185 ms/层）、
+  QSA mask 构建与 host 侧调度。下一步优先 MoE 融合 kernel 与 HC 小
+  GEMV/`lora` 激活融合。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度会触发首次编译**：当前 bucket 只固定了 MoE/HC 的 T（16），
@@ -548,13 +603,13 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
    机器有 755GB，足够，但多实例部署需计入 host RAM。
 8. **vision 仍不支持**：只加载文本主干与 MTP 权重；vision 塔权重加载时跳过
    （loader 报告 `ignored_aux: 394` 含 vision 等 aux 权重）。
-9. **未达到 100 tok/s 目标**：MTP + 图路径实测端到端约 **24–26 tok/s**、
-   decode 段约 **34 tok/s**（k=1，TP8，greedy，32 token），距离单路
-   >100 tok/s 仍有约 3–4× 差距。主要受 target 图 **30.3 ms/step** 限制
-   （已集成 masked TBE FA 与 AscendC GDN 递推 kernel；剩余热点是 40 层
-   MoE、HC mixer、GDN conv/prep 以及 host 侧调度/拒绝采样）。后续方向：
-   GDN 前端与递推进一步融合、MoE/HC 融合 kernel、host 与 target 执行重叠、
-   图内多步/更深的 MTP 验证。
+9. **未达到 100 tok/s 目标**：MTP + 图路径实测端到端约 **26–27 tok/s**、
+   decode 段约 **37 tok/s**（k=1，TP8，greedy，32 token），距离单路
+   >100 tok/s 仍有约 2.7× 差距。主要受 target 图 **约 26.5 ms/step** 限制
+   （已集成 masked TBE FA、AscendC GDN 前端+递推与 HC combine+gate
+   kernel；剩余热点是 40 层 MoE、HC 的两个小线性、QSA mask 构建以及
+   host 侧调度/拒绝采样）。后续方向：MoE 融合 kernel、HC 小 GEMV 与
+   `lora` 激活融合、host 与 target 执行重叠、图内多步/更深的 MTP 验证。
 10. **MTP greedy 分支非确定性**：MTP + 图路径下同一 prompt 重复运行仍可能出现
     "Germany is Berlin" / "Spain is Madrid" 等正确但非预期的分支翻转（详见 3.6.4）；
   旧非 MTP 也有类似近 tie 翻转，但 MTP 路径频率更高，根因尚未完全定位。

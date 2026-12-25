@@ -4,9 +4,9 @@
 **Qwen4-35B-A3B** 的 vLLM-Ascend 0.30 回移、纯 torch/torch_npu 模型核心、
 采样 fallback、int8 路由专家与部署脚本。
 
-> **状态：已跑通并完成真机实测（2026-12-24，MTP/图捕获、TBE FA 与 AscendC 融合 GDN 更新于 2026-12-25）。**
+> **状态：已跑通并完成真机实测（2026-12-24，MTP/图捕获、TBE FA、AscendC 融合 GDN 与 HC 更新于 2026-12-25）。**
 > FP16 TP8、FP16 TP4×2、int8 路由专家 TP4×2、MTP 投机解码 + 手工
-> `aclmdlRI` 图捕获、TBE/TIK masked flash attention 与 AscendC 融合 GDN
+> `aclmdlRI` 图捕获、TBE/TIK masked flash attention、AscendC 融合 GDN 与 HC
 > 递推 kernel 均已在真机验证；
 > 完整实测数据、优化细节、W8A8 硬件探测结论和已知限制见
 > [docs/implementation.md](docs/implementation.md)。
@@ -45,6 +45,14 @@
   30.3 ms，前端+递推 26.8–27.4 ms，合计约 -5 ms/step）；独立内核对拍
   最大误差 4.5e-8（前端）/4.5e-8（递推）。`QWEN4_FUSED_GDN=0` 回退纯
   torch，`QWEN4_FUSED_GDN_FRONT=0` 仅关闭前端 kernel。
+- **AscendC 融合 HC mixer（2026-12-25）**：为 `GatedResidual`
+  （HyperConnection）实现 `qwen4_hc_combine_norm`（combine + 分组 Gemma
+  RMSNorm）与 `qwen4_hc_gate_mean`（`mean(sigmoid(gate)*xn)`）两个
+  AscendC kernel；81 个 mixer（40 层×2 + final）全部启用后 target 图
+  torch op 数 **4912→3610**，target 执行 **约 27→约 26.5 ms**。
+  32 token 端到端非流式 **25.9–27.2 tok/s**（平均约 26.6），流式 decode
+  段 **37.0–37.5 tok/s**（平均约 37.3）；独立内核对拍最大误差：
+  combine 0 / xn 9.8e-4 / gate_mean 3.1e-5。`QWEN4_FUSED_HC=0` 可关闭。
 - **2D Full Mesh**：8 卡是 2 行 × 4 列；TP4×2 让每个副本占一行 4 卡（0-3 / 4-7），
   all-reduce 留在行内 HCCS，跨行只做 DP。
 - **性能（旧基线，非 MTP，greedy 流式）**：
@@ -56,19 +64,19 @@
     两副本混合并发（A=FP16，B=w8a8）聚合吞吐 **6.56 tok/s**（另一轮 7.25 tok/s，
     存在波动）。
 - **MTP + 图捕获 + 融合 kernel 性能（2026-12-25，TP8，greedy，`max_tokens=32`，单请求）**：
-  - 启用 masked TBE FA + AscendC 融合 GDN 后，target 图执行从仅 FA 的
-    约 32.0 ms 降到 **约 27 ms**（前端+递推，-15%）；端到端 32 token
-    （同时启用两个 kernel）非流式 **24.0–25.4 tok/s**（平均约 24.9），
-    流式暖 TTFT **0.41–0.44 s**，decode 段 **32.6–36.7 tok/s**
-    （3 次平均约 34.4）。端到端受 MTP acceptance/分支翻转波动影响较大，
-    device 时间下降比端到端 TPS 更稳定可重复。
+  - 启用 masked TBE FA + AscendC 融合 GDN + HC 后，target 图执行从仅
+    FA 的约 32.0 ms 降到 **约 26.5 ms**（-17%）；端到端 32 token
+    非流式 **25.9–27.2 tok/s**（平均约 26.6），流式暖 TTFT
+    **0.357–0.384 s**，decode 段 **37.0–37.5 tok/s**（3 次平均约 37.3）。
+    端到端受 MTP acceptance/分支翻转波动影响，device 时间下降比端到端
+    TPS 更稳定可重复。
   - 16 token 暖请求 wall **0.94 s**（旧非 MTP eager 约 4 s）；首次含图捕获/编译
     的冷请求约 **99 s**（关闭 FA 约 86–89 s），之后暖请求稳定。
   - 相对 MTP eager（约 5.3 tok/s）提升约 **5–6×**，相对旧非 MTP 基线（约
     3.9–4.0 tok/s）提升约 **6×**；**尚未达到单路 >100 tok/s（<10 ms/token）**，
-    主要瓶颈是 target 图约 27 ms/step（启用 masked TBE FA 与融合 GDN 后；
-    其中 10 层 QSA attention 约 5.9 ms，剩余主体是 40 层 MoE、HC mixer
-    与 QSA mask/线性）以及约 10–20 ms/step 的
+    主要瓶颈是 target 图约 26.5 ms/step（启用 masked TBE FA 与融合
+    GDN/HC 后；其中 10 层 QSA attention 约 5.9 ms，剩余主体是 40 层
+    MoE、HC 两个小线性与 QSA mask/线性）以及约 10–20 ms/step 的
     host/调度开销。详见
     [docs/implementation.md](docs/implementation.md#36-mtp-投机解码与手工图捕获2026-12-25)
     、[3.7 节](docs/implementation.md#37-tbetik-flashattention-集成qsa2026-12-25)
@@ -137,7 +145,7 @@ qwen4-910a/
 │   │   ├── graph_decode_spec.py # MTP target/draft 固定 T 验证图
 │   │   ├── fa910a.py         # TBE/TIK FA 内核加载与 launch slot 管理
 │   │   ├── fa910a/           # C launcher 源码、masked 内核 .o/.json、构建脚本
-│   │   ├── fused_gdn.py      # AscendC 融合 GDN 递推内核加载与 launch slot 管理
+│   │   ├── fused_gdn.py      # AscendC 融合 GDN/HC 内核加载与 launch slot 管理
 │   │   ├── fused/            # AscendC kernel 源码、C launcher、Makefile、预编译 .o/.so
 │   │   ├── ngram_state.py    # 投机解码 host token 历史 / ngram context
 │   │   ├── vllm_model.py     # vLLM V2 adapter（bucket padding、logits）
@@ -154,6 +162,8 @@ qwen4-910a/
 │   ├── test_fa_qsa_tiny.py   # 真实 QSA 头布局的 FA 图 vs eager parity
 │   ├── test_fa910a_kernel.py # masked TBE FA 内核数值自检
 │   ├── test_fused_gdn_recurrent.py # 融合 GDN 递推内核对拍与 RI replay 测试
+│   ├── test_fused_gdn_front.py # 融合 GDN 前端内核对拍与 RI replay 测试
+│   ├── test_fused_hc.py      # 融合 HC combine+norm / gate-mean 内核对拍测试
 │   └── ...（其他探针/基准脚本）
 ├── tests/
 │   ├── test_core.py          # CPU 参考实现与原模型对拍
@@ -176,6 +186,7 @@ qwen4-910a/
 | MTP 投机解码 + 手工图捕获 | k=1 默认开启；target/draft 固定 T 图；k=2 已实测 | ✅ 已实现并实测（距 100 tok/s 目标仍有差距） |
 | TBE/TIK masked FlashAttention | target QSA 图内集成；H=2/4 kernel + C launcher；`QWEN4_FA910A=0` 可关 | ✅ 已实现并实测（target 35.1→33.0 ms） |
 | AscendC 融合 GDN（前端+递推） | target GDN 图内集成；30 层；`QWEN4_FUSED_GDN=0` 可回退 | ✅ 已实现并实测（target 32.0→约 27 ms） |
+| AscendC 融合 HC mixer | target 81 个 mixer；`QWEN4_FUSED_HC=0` 可回退 | ✅ 已实现并实测（target 约 27→约 26.5 ms；op 4912→3610） |
 | `docs/implementation.md` | 实测性能/精度/限制/复现命令 | ✅ 已发布 |
 | `patches/README.md` | 补丁说明 | ✅ 已更新 |
 | 910A 镜像说明 | 参考 `docker/Dockerfile` + 构建/校验/运行时说明 | 📄 已提供（镜像本身未在本会话构建/推送） |

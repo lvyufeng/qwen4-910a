@@ -19,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import struct
 import time
 from typing import Any
 
@@ -57,6 +58,7 @@ class _GraphBase:
         self._capture_streams: list[tuple[ctypes.c_void_p, Any]] = []
         self._chunk_names: list[str] = []
         self._kept_chunks: list[list[torch.Tensor]] = []
+        self._fused_hc_buffers: list[torch.Tensor] = []
         self._last_modes: list[KeepOutputs] = []
         self._captured = False
         self._capture_stream_raw = 0
@@ -325,6 +327,7 @@ class SpecTargetGraphRunner(_GraphBase):
                 self.ple_ctx[i] = [ple.eos_token_id] * ple.ngram_ctx_len
         self._init_fa()
         self._init_fused_gdn()
+        self._init_fused_hc()
 
     def _init_fa(self) -> None:
         self._fa = _fa910a.Fa910a.get()
@@ -567,6 +570,223 @@ class SpecTargetGraphRunner(_GraphBase):
                 f"rows={st['rows']} front_layers={n_front}",
                 flush=True,
             )
+
+    def _init_fused_hc(self) -> None:
+        self._fused_hc = None
+        self._fused_hc_meta: dict[int, dict[str, Any]] = {}
+        if os.environ.get("QWEN4_FUSED_HC", "1") in ("", "0", "false", "False"):
+            return
+        fg = _fused_gdn.FusedGdn.get()
+        if fg is None or not getattr(fg, "has_hc", False):
+            return
+        T = self.T
+        Hc = int(self.hc_count)
+        H = int(self.hidden_size)
+        if (
+            self.dtype != torch.float16
+            or H <= 0
+            or (H & (H - 1)) != 0
+            or H % 256 != 0
+            or Hc <= 0
+            or Hc > 8
+            or T * Hc > 64
+        ):
+            return
+        mixers: list[Any] = []
+        for layer in self.text.layers:
+            mixers.append(layer.attn_hyper_connection)
+            mixers.append(layer.mlp_hyper_connection)
+        mixers.append(self.text.hyper_connection_mixer)
+        inj_count = max(16, ((T * Hc + 15) // 16) * 16)
+        combine_blocks = T * Hc
+        gate_blocks = T * (H // 256)
+        for hc in mixers:
+            try:
+                if (
+                    int(hc.hc_count) != Hc
+                    or int(hc.hidden_size) != H
+                    or int(hc.hc_hidden_size) != Hc * H
+                ):
+                    continue
+                use_combine = bool(getattr(hc, "use_combine", False))
+                down_w = hc.input_mix_weight_down.weight
+                up_w = hc.input_mix_weight_up.weight
+                if down_w.dtype != torch.float16 or up_w.dtype != torch.float16:
+                    continue
+                if down_w.shape[1] != Hc * H or up_w.shape[0] != Hc * H:
+                    continue
+                if use_combine:
+                    inject_w = hc.block_inject_weight.weight
+                    ver = (down_w._version, inject_w._version)
+                    fused = hc._fused_down_inject
+                    if (
+                        fused is None
+                        or hc._fused_down_inject_ver != ver
+                        or fused.device != self.device
+                    ):
+                        fused = torch.cat([down_w, inject_w], dim=0)
+                        hc._fused_down_inject = fused
+                        hc._fused_down_inject_ver = ver
+                else:
+                    fused = down_w
+                scale = hc.hc_norm._scale_t(torch.float16).contiguous()
+                eps_bits = struct.unpack(
+                    "<i", struct.pack("<f", float(hc.eps))
+                )[0]
+                slots = fg.alloc_slots(2)
+                self._fused_hc_meta[id(hc)] = {
+                    "use_combine": use_combine,
+                    "fused_down": fused,
+                    "up_weight": up_w,
+                    "lora_rank": int(down_w.shape[0]),
+                    "scale": scale,
+                    "combine_slot": slots[0],
+                    "gate_slot": slots[1],
+                    "combine_blocks": combine_blocks,
+                    "gate_blocks": gate_blocks,
+                    "params_combine": torch.tensor(
+                        [T, Hc, H, 1, inj_count, eps_bits],
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
+                    "params_mix": torch.tensor(
+                        [T, Hc, H, 0, inj_count, eps_bits],
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
+                    "params_gate": torch.tensor(
+                        [T, Hc, H, 256],
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
+                }
+            except Exception as exc:
+                print(f"[qwen4-fused-hc] mixer skipped: {exc}", flush=True)
+                continue
+        if self._fused_hc_meta:
+            self._fused_hc = fg
+            print(
+                f"[qwen4-fused-hc] target T={T} "
+                f"mixers={len(self._fused_hc_meta)} "
+                f"combine_blocks={combine_blocks} gate_blocks={gate_blocks}",
+                flush=True,
+            )
+
+    def _hc_keep(self, tensor: torch.Tensor) -> torch.Tensor:
+        self._fused_hc_buffers.append(tensor)
+        return tensor
+
+    def _hc_launch_combine_norm(
+        self,
+        hc: Any,
+        hidden: torch.Tensor,
+        prev_block: torch.Tensor | None,
+        prev_inj: torch.Tensor | None,
+        mode: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        meta = self._fused_hc_meta.get(id(hc))
+        if (
+            meta is None
+            or self._fused_hc is None
+            or hidden.dtype != torch.float16
+        ):
+            return None
+        if mode == 1:
+            if prev_block is None or prev_inj is None:
+                return None
+            inj_c = self._hc_keep(prev_inj.contiguous())
+            combined = self._hc_keep(torch.empty_like(hidden))
+            prev_block_ptr = int(prev_block.data_ptr())
+            prev_inj_ptr = int(inj_c.data_ptr())
+            params_ptr = int(meta["params_combine"].data_ptr())
+        else:
+            combined = hidden
+            prev_block_ptr = int(hidden.data_ptr())
+            prev_inj_ptr = int(hidden.data_ptr())
+            params_ptr = int(meta["params_mix"].data_ptr())
+        xn = self._hc_keep(torch.empty_like(hidden))
+        stream_ptr = int(getattr(self, "_capture_stream_raw", 0) or 0)
+        _fused_gdn.flush_task_queue(self.device)
+        self._fused_hc.launch_hc_combine_norm(
+            int(meta["combine_slot"]),
+            int(meta["combine_blocks"]),
+            int(hidden.data_ptr()),
+            prev_block_ptr,
+            prev_inj_ptr,
+            int(meta["scale"].data_ptr()),
+            int(combined.data_ptr()),
+            int(xn.data_ptr()),
+            params_ptr,
+            stream_ptr,
+        )
+        return combined, xn
+
+    def _hc_mix_from_normed(
+        self, hc: Any, xn: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        meta = self._fused_hc_meta.get(id(hc))
+        if (
+            meta is None
+            or self._fused_hc is None
+            or xn.dtype != torch.float16
+        ):
+            return hc._mix_from_normed(xn)
+        if meta["use_combine"]:
+            down_inj = F.linear(xn, meta["fused_down"])
+            lora, injection = down_inj.split(
+                [meta["lora_rank"], int(hc.hc_count)], dim=-1
+            )
+        else:
+            lora = F.linear(xn, meta["fused_down"])
+            injection = None
+        lora = F.silu(lora / hc.hc_count)
+        gate = F.linear(lora, meta["up_weight"])
+        out = self._hc_keep(
+            torch.empty(
+                self.T,
+                self.hidden_size,
+                dtype=torch.float16,
+                device=self.device,
+            )
+        )
+        stream_ptr = int(getattr(self, "_capture_stream_raw", 0) or 0)
+        _fused_gdn.flush_task_queue(self.device)
+        self._fused_hc.launch_hc_gate_mean(
+            int(meta["gate_slot"]),
+            int(meta["gate_blocks"]),
+            int(gate.data_ptr()),
+            int(xn.data_ptr()),
+            int(out.data_ptr()),
+            int(meta["params_gate"].data_ptr()),
+            stream_ptr,
+        )
+        return out, injection
+
+    def _hc_combine_and_mix(
+        self,
+        hc: Any,
+        hidden: torch.Tensor,
+        prev_block: torch.Tensor | None,
+        prev_inj: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        res = self._hc_launch_combine_norm(
+            hc, hidden, prev_block, prev_inj, 1
+        )
+        if res is None:
+            return hc.combine_and_mix(hidden, prev_block, prev_inj)
+        combined, xn = res
+        block_input, injection = self._hc_mix_from_normed(hc, xn)
+        return combined, block_input, injection
+
+    def _hc_mix(
+        self, hc: Any, hidden: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        res = self._hc_launch_combine_norm(hc, hidden, None, None, 0)
+        if res is None:
+            return hc.mix(hidden)
+        _, xn = res
+        block_input, injection = self._hc_mix_from_normed(hc, xn)
+        return hidden, block_input, injection
 
     # ---- state transfer -------------------------------------------------
     def mark_eager(self) -> None:
@@ -1010,19 +1230,21 @@ class SpecTargetGraphRunner(_GraphBase):
             self._ple_hidden = hidden_states
             hidden_states = hidden_states + self._ple_forward_graph(i)
         if block_output is not None and injection is not None:
-            hidden_states, block_input, injection = attn_hc.combine_and_mix(
-                hidden_states, block_output, injection
+            hidden_states, block_input, injection = self._hc_combine_and_mix(
+                attn_hc, hidden_states, block_output, injection
             )
         else:
-            hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+            hidden_states, block_input, injection = self._hc_mix(
+                attn_hc, hidden_states
+            )
         self._attn_input = block_input
         if layer.linear_attn is not None:
             attn_out = self._gdn_forward_graph(i)
         else:
             attn_out = self._qsa_forward_graph(i)
         mlp_hc = layer.mlp_hyper_connection
-        hidden_states, block_input, injection = mlp_hc.combine_and_mix(
-            hidden_states, attn_out, injection
+        hidden_states, block_input, injection = self._hc_combine_and_mix(
+            mlp_hc, hidden_states, attn_out, injection
         )
         mlp_out = layer.mlp(block_input)
         return hidden_states, mlp_out, injection
@@ -1069,7 +1291,8 @@ class SpecTargetGraphRunner(_GraphBase):
 
         def build_final() -> None:
             mixer = self.text.hyper_connection_mixer
-            multi, sample, _ = mixer.combine_and_mix(
+            multi, sample, _ = self._hc_combine_and_mix(
+                mixer,
                 self._handoff_hidden[src],
                 self._handoff_block[src],
                 self._handoff_inj[src],

@@ -23,7 +23,7 @@ static struct {
 } g_tab[FUSED_MAX];
 static int g_tab_n = 0;
 
-#define FUSED_SLOT_MAX 128
+#define FUSED_SLOT_MAX 512
 typedef struct {
     void *q;
     void *k;
@@ -56,6 +56,27 @@ typedef struct {
 } gdn_front_args_t;
 static gdn_front_args_t g_gdn_front_args[FUSED_SLOT_MAX];
 static rtArgsEx_t g_gdn_front_rt_args[FUSED_SLOT_MAX];
+
+typedef struct {
+    void *hidden;
+    void *prev_block;
+    void *prev_inj;
+    void *scale;
+    void *combined;
+    void *xn;
+    void *params;
+} hc_combine_norm_args_t;
+static hc_combine_norm_args_t g_hc_combine_args[FUSED_SLOT_MAX];
+static rtArgsEx_t g_hc_combine_rt_args[FUSED_SLOT_MAX];
+
+typedef struct {
+    void *gate;
+    void *xn;
+    void *out;
+    void *params;
+} hc_gate_mean_args_t;
+static hc_gate_mean_args_t g_hc_gate_args[FUSED_SLOT_MAX];
+static rtArgsEx_t g_hc_gate_rt_args[FUSED_SLOT_MAX];
 
 int qwen4_fused_init(int force) {
     if (g_inited) return 0;
@@ -172,6 +193,52 @@ int qwen4_gdn_front_launch(
     a_args->beta = beta;
     a_args->params = params;
     rtArgsEx_t *ai = &g_gdn_front_rt_args[slot];
+    memset(ai, 0, sizeof(*ai));
+    ai->args = (void *)a_args;
+    ai->argsSize = (uint32_t)sizeof(*a_args);
+    ai->isNoNeedH2DCopy = 0;
+    return (int)rtKernelLaunchWithFlagV2(
+        (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);
+}
+
+int qwen4_hc_combine_norm_launch(
+    void *hdl, const char *kernel_name, uint32_t num_blocks, int slot,
+    void *hidden, void *prev_block, void *prev_inj, void *scale,
+    void *combined, void *xn, void *params, void *stream) {
+    (void)kernel_name;
+    if (!hdl || slot < 0 || slot >= FUSED_SLOT_MAX) return -1;
+    const char *stub = find_stub(hdl);
+    if (!stub) return -1;
+    hc_combine_norm_args_t *a_args = &g_hc_combine_args[slot];
+    a_args->hidden = hidden;
+    a_args->prev_block = prev_block;
+    a_args->prev_inj = prev_inj;
+    a_args->scale = scale;
+    a_args->combined = combined;
+    a_args->xn = xn;
+    a_args->params = params;
+    rtArgsEx_t *ai = &g_hc_combine_rt_args[slot];
+    memset(ai, 0, sizeof(*ai));
+    ai->args = (void *)a_args;
+    ai->argsSize = (uint32_t)sizeof(*a_args);
+    ai->isNoNeedH2DCopy = 0;
+    return (int)rtKernelLaunchWithFlagV2(
+        (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);
+}
+
+int qwen4_hc_gate_mean_launch(
+    void *hdl, const char *kernel_name, uint32_t num_blocks, int slot,
+    void *gate, void *xn, void *out, void *params, void *stream) {
+    (void)kernel_name;
+    if (!hdl || slot < 0 || slot >= FUSED_SLOT_MAX) return -1;
+    const char *stub = find_stub(hdl);
+    if (!stub) return -1;
+    hc_gate_mean_args_t *a_args = &g_hc_gate_args[slot];
+    a_args->gate = gate;
+    a_args->xn = xn;
+    a_args->out = out;
+    a_args->params = params;
+    rtArgsEx_t *ai = &g_hc_gate_rt_args[slot];
     memset(ai, 0, sizeof(*ai));
     ai->args = (void *)a_args;
     ai->argsSize = (uint32_t)sizeof(*a_args);
