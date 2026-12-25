@@ -29,6 +29,8 @@ GDN_REC_KERNEL = "qwen4_gdn_recurrent"
 GDN_FRONT_KERNEL = "qwen4_gdn_front"
 HC_COMBINE_KERNEL = "qwen4_hc_combine_norm"
 HC_GATE_KERNEL = "qwen4_hc_gate_mean"
+MOE_GATE_UP_KERNEL = "qwen4_moe_gate_up"
+MOE_DOWN_KERNEL = "qwen4_moe_down"
 FUSED_SLOT_MAX = 511
 
 
@@ -96,6 +98,20 @@ class FusedGdn:
             ctypes.c_int,
         ] + [ctypes.c_void_p] * 4 + [ctypes.c_void_p]
         self._lib.qwen4_hc_gate_mean_launch.restype = ctypes.c_int
+        self._lib.qwen4_moe_gate_up_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ] + [ctypes.c_void_p] * 5 + [ctypes.c_void_p]
+        self._lib.qwen4_moe_gate_up_launch.restype = ctypes.c_int
+        self._lib.qwen4_moe_down_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ] + [ctypes.c_void_p] * 6 + [ctypes.c_void_p]
+        self._lib.qwen4_moe_down_launch.restype = ctypes.c_int
         rc = self._lib.qwen4_fused_init(0)
         if rc != 0:
             raise FusedGdnUnavailable(f"qwen4_fused_init failed: {rc}")
@@ -133,6 +149,24 @@ class FusedGdn:
             h = self._lib.qwen4_fused_register(hc_obj.encode(), self._hc_gate_name)
             if h:
                 self._hc_gate_hdl = h
+        self._moe_gu_hdl = None
+        self._moe_gu_name = MOE_GATE_UP_KERNEL.encode()
+        self._moe_down_hdl = None
+        self._moe_down_name = MOE_DOWN_KERNEL.encode()
+        moe_obj = os.path.join(FUSED_KERNEL_DIR, MOE_GATE_UP_KERNEL + ".o")
+        if os.path.exists(moe_obj):
+            h = self._lib.qwen4_fused_register(
+                moe_obj.encode(), self._moe_gu_name
+            )
+            if h:
+                self._moe_gu_hdl = h
+        moe_obj = os.path.join(FUSED_KERNEL_DIR, MOE_DOWN_KERNEL + ".o")
+        if os.path.exists(moe_obj):
+            h = self._lib.qwen4_fused_register(
+                moe_obj.encode(), self._moe_down_name
+            )
+            if h:
+                self._moe_down_hdl = h
 
     @property
     def has_front(self) -> bool:
@@ -143,6 +177,10 @@ class FusedGdn:
         return (
             self._hc_combine_hdl is not None and self._hc_gate_hdl is not None
         )
+
+    @property
+    def has_moe(self) -> bool:
+        return self._moe_gu_hdl is not None and self._moe_down_hdl is not None
 
     def alloc_slots(self, count: int) -> list[int]:
         start = self._next_slot
@@ -298,6 +336,70 @@ class FusedGdn:
         if rc != 0:
             raise RuntimeError(
                 f"qwen4_hc_gate_mean_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+    def launch_moe_gate_up(
+        self,
+        slot: int,
+        blocks: int,
+        x_ptr: int,
+        ids_ptr: int,
+        gate_up_ptr: int,
+        act_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._moe_gu_hdl is None:
+            raise RuntimeError("qwen4_moe_gate_up kernel is not loaded")
+        rc = self._lib.qwen4_moe_gate_up_launch(
+            ctypes.c_void_p(self._moe_gu_hdl),
+            self._moe_gu_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(x_ptr),
+            ctypes.c_void_p(ids_ptr),
+            ctypes.c_void_p(gate_up_ptr),
+            ctypes.c_void_p(act_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_moe_gate_up_launch(slot={slot}, blocks={blocks}) "
+                f"failed: {rc}"
+            )
+
+    def launch_moe_down(
+        self,
+        slot: int,
+        blocks: int,
+        act_ptr: int,
+        down_ptr: int,
+        ids_ptr: int,
+        topk_ptr: int,
+        out_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._moe_down_hdl is None:
+            raise RuntimeError("qwen4_moe_down kernel is not loaded")
+        rc = self._lib.qwen4_moe_down_launch(
+            ctypes.c_void_p(self._moe_down_hdl),
+            self._moe_down_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(act_ptr),
+            ctypes.c_void_p(down_ptr),
+            ctypes.c_void_p(ids_ptr),
+            ctypes.c_void_p(topk_ptr),
+            ctypes.c_void_p(out_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_moe_down_launch(slot={slot}, blocks={blocks}) "
                 f"failed: {rc}"
             )
 

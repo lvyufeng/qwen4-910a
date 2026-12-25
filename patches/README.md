@@ -15,8 +15,8 @@
 | `qwen4_ascend/graph_decode_spec.py` | MTP target 固定 `T=k+1` 验证图（GDN/PLE 回滚快照）与 draft 固定 T 图（k=2 时 T=3/T=1 共享 KV） |
 | `qwen4_ascend/fa910a.py` | TBE/TIK QSA flash attention 内核加载、masked/unmasked launch、静态 slot 管理、task-queue 冲刷 |
 | `qwen4_ascend/fa910a/` | C launcher（`qwen4_fa_lib.c`，`rtKernelLaunchWithFlagV2` + `rtArgsEx_t`）、`Makefile`、`build_kernel.py`、预编译 H=2/H=4 masked 内核（`.o/.json`）与 `libqwen4_fa.so` |
-| `qwen4_ascend/fused_gdn.py` | AscendC 融合 GDN/HC kernel 加载、launch slot 管理与 task-queue 冲刷 |
-| `qwen4_ascend/fused/` | AscendC 源码（`gdn_front_kernel.cpp`、`gdn_recurrent_kernel.cpp`、`hc_combine_norm_kernel.cpp`、`hc_gate_mean_kernel.cpp`，dav-c100）、C launcher（`qwen4_fused_lib.c`）、`Makefile`、预编译 `.o` 与 `libqwen4_fused.so` |
+| `qwen4_ascend/fused_gdn.py` | AscendC 融合 GDN/HC/MoE kernel 加载、launch slot 管理与 task-queue 冲刷 |
+| `qwen4_ascend/fused/` | AscendC 源码（`gdn_front_kernel.cpp`、`gdn_recurrent_kernel.cpp`、`hc_combine_norm_kernel.cpp`、`hc_gate_mean_kernel.cpp`、`moe_gate_up_kernel.cpp`、`moe_down_kernel.cpp`，dav-c100）、C launcher（`qwen4_fused_lib.c`）、`Makefile`、预编译 `.o` 与 `libqwen4_fused.so` |
 | `qwen4_ascend/ngram_state.py` | 投机解码 host 侧 accepted-token 历史与 PLE ngram context |
 | `qwen4_ascend/sampling_fallback.py` | V2 sampler 的 PyTorch fallback：`gumbel_sample`（greedy device fast path + 确定性 CPU Gumbel 非 greedy）、`apply_temperature`、`post_update`、`gather_block_tables`、`compute_slot_mappings`、`prepare_pos_seq_lens` 等，及 `[qwen4-rt]` profiling 包装 |
 | `qwen4_ascend/__init__.py` | 包入口 |
@@ -94,6 +94,21 @@ python scripts/install_qwen4_vllm.py
 - 数值自检：`python scripts/test_fused_hc.py`（需要 NPU）。
 - 环境变量 `QWEN4_FUSED_HC=0` 关闭 HC 融合（回退 torch）。
 
+## AscendC 融合 MoE 路由专家
+
+- `fused/moe_gate_up_kernel.cpp`：`qwen4_moe_gate_up` 直接从选中的
+  `gate_up_proj[e]` 读取 8 行 gate + 8 行 up 权重，计算 `gu` 与
+  `silu(g)*u`，不物化 `[T*K,2I,H]` gather（8.4 MB/层）。
+- `fused/moe_down_kernel.cpp`：`qwen4_moe_down` 直接从 `down_proj[e]`
+  读取 64 行权重，`act[64]` 广播后以 repeat=64 的 `WholeReduceSum`
+  一次求 64 行点积，再乘 `topk_w` 并在 fp32 中累加，不物化
+  `[T*K,H,I]` gather（4.2 MB/层）。
+- 40 层各 2 个 raw launch；router/shared/topk 仍走 torch。
+  target 图 torch op 数 **3610→2850**，target 执行约 26.5→约 24.9 ms
+  （相对仅 FA 的 32.0 ms 累计 -22%）。
+- 数值自检：`python scripts/test_fused_moe.py`（需要 NPU）。
+- 环境变量 `QWEN4_FUSED_MOE=0` 关闭 MoE 融合（回退 torch）。
+
 ## W8A8 说明
 
 本机 910A + CANN 9.2 实测不支持 ACLNN int8 matmul（详见
@@ -124,5 +139,6 @@ python scripts/install_qwen4_vllm.py
 - AscendC 融合 GDN（前端+递推）默认在 target GDN 图内开启；
   `QWEN4_FUSED_GDN=0` 回退，`QWEN4_FUSED_GDN_FRONT=0` 仅关闭前端。
 - AscendC 融合 HC mixer 默认开启，`QWEN4_FUSED_HC=0` 回退。
+- AscendC 融合 MoE 路由专家默认开启，`QWEN4_FUSED_MOE=0` 回退。
   性能、正确性边界（含 greedy 分支非确定性）与 100 tok/s 目标差距见
   `docs/implementation.md` 3.6–3.8 节。

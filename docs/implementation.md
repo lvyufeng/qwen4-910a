@@ -577,6 +577,61 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
   QSA mask 构建与 host 侧调度。下一步优先 MoE 融合 kernel 与 HC 小
   GEMV/`lora` 激活融合。
 
+### 3.10 AscendC 融合 MoE 路由专家（2026-12-25）
+
+- **动机**：每个 MoE 层（共 40 层）对 `top_k=8` 个专家执行
+  `index_select(gate_up_proj[e])`（`[16,128,2048]` fp16 = 8.4 MB）、
+  `bmm`、`index_select(down_proj[e])`（`[16,2048,64]` = 4.2 MB）、
+  `bmm`。每层要物化并再次读取 12.6 MB gather 权重（40 层约 503 MB/step），
+  是 target 图除 QSA 外最大的单块。
+- **内核实现**（`fused/moe_gate_up_kernel.cpp`、`fused/moe_down_kernel.cpp`，
+  dav-c100）：
+  1. `qwen4_moe_gate_up`：64 个 block（`T*K*(I/16)`），每 block 负责一个
+     `(token, top-k slot)` 的 16 个中间通道。直接从 `gate_up_proj[e]`
+     读取 8 行 gate + 8 行 up（每批 64 KB，2 批），不物化 gather；每行
+     对 H=2048 做 fp32 点积（对折加法 + `WholeReduceSum`），按 fp16 舍入
+     后计算 `silu(g)*u`，写 `act [T*K, I]` fp16。
+  2. `qwen4_moe_down`：32 个 block（`T*(H/128)`），每 block 负责一个 token
+     的 128 个 hidden 行；对每个 top-k 专家每次取 64 行 down 权重
+     （`ROWS=64`，2 批），把 `act[64]` 广播 64 份后用 **repeat=64 的
+     `WholeReduceSum`** 一次得到 64 行点积；按 fp16 舍入点积并乘
+     `topk_w`（同样 fp16 舍入）后 fp32 累加，最后写 `[T,H]` fp16。
+  - Router 的 `F.linear`、softmax/topk/norm、shared expert 的激活与 down
+    线性仍走 torch；`e_flat` 转 int32（每层 1 个 op）传给 kernel，
+    `topk_w` reshape 为连续 fp16。40 层各占 2 个 raw slot（共 80），
+    加上 GDN 60 + HC 162 共 302 个，slot 表上限 512 足够。
+  - 守卫：FP16、非 int8 专家、`E==256`、`I==64`、`T*K<=16`、
+    `H` 为 2 的幂且 `H%128==0`、`T<=16`；不满足回退 torch。
+    `QWEN4_FUSED_MOE=0` 可关闭。
+- **优化过程（重要）**：第一版 gate_up 每行一次 `DataCopy`+`PIPE_ALL`，
+  down 用 `ROWS=8` 每批一次 `PIPE_ALL`，虽然 op 数 3610→2850，但
+  target 执行 **26.6–27.1 ms**，比只融合 HC 的 26.2–26.8 ms 还慢
+  （权重读取被 32 次/128 次 MTE2 同步串行化）。把 gate_up 改为每批
+  8 行 gate+8 行 up 一次装入 64 KB UB、down 的 `ROWS` 从 8 提到 64
+  （每专家 2 批，block 内 16 次循环）后，target 降到 **24.8–25.0 ms**，
+  反超 torch 约 1.7 ms/step。
+- **数值验证**：`scripts/test_fused_moe.py`（T=2,K=8,I=64,H=2048,E=256）：
+  `act` 对 fp16 参考链最大 3.05e-5（对 NPU torch `bmm` 路径 9.77e-4）；
+  `out` 对参考链 2.44e-4（对 NPU torch 3.66e-4）；`aclmdlRI`
+  capture+replay 误差完全相同。真机 40/40 层全部启用
+  （`layers=[0..39] blocks_gu=64 blocks_dn=32`），输出连贯。
+- **实测性能**：
+  - target 图 torch op 数 **3610→2850**（-760；两个 raw launch 不计入），
+    all-reduce 仍为 81。
+  - target 图执行（`/tmp/qwen4_profile_on`）从 26.2–26.8 ms 降到
+    **24.75–25.5 ms**（稳定样本 24.87/25.02/24.81/24.85/24.75 ms，
+    冷启步 26.67/46.92 ms）；相对仅 FA 的 32.0 ms 累计提速约 **22%**，
+    相对仅 GDN 融合的约 27.0 ms 累计 -2.1 ms/step。
+  - 32 token 端到端：非流式 **25.0–27.2 tok/s**（5 次
+    27.09/27.21/27.16/25.03/25.87，平均约 26.5），与只融合 HC 的
+    25.9–27.2（平均 26.6）在 MTP 分支噪声内；流式暖 TTFT
+    **0.378–0.397 s**，decode 段 **37.9–38.3 tok/s**（3 次
+    37.86/38.16/38.34，平均约 38.1），相对 37.3 略有提升。
+    target device 时间的 1.7 ms 下降在端到端被 host/MTP 波动部分掩盖。
+- **仍剩余热点**：MoE router/shared/topk 的 torch 小线性与 topk、HC 的
+  两个小线性、GDN `rmsnorm_gated`/`out_proj`、QSA mask 构建和 host 侧
+  调度/拒绝采样。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度会触发首次编译**：当前 bucket 只固定了 MoE/HC 的 T（16），
@@ -604,12 +659,13 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
 8. **vision 仍不支持**：只加载文本主干与 MTP 权重；vision 塔权重加载时跳过
    （loader 报告 `ignored_aux: 394` 含 vision 等 aux 权重）。
 9. **未达到 100 tok/s 目标**：MTP + 图路径实测端到端约 **26–27 tok/s**、
-   decode 段约 **37 tok/s**（k=1，TP8，greedy，32 token），距离单路
-   >100 tok/s 仍有约 2.7× 差距。主要受 target 图 **约 26.5 ms/step** 限制
-   （已集成 masked TBE FA、AscendC GDN 前端+递推与 HC combine+gate
-   kernel；剩余热点是 40 层 MoE、HC 的两个小线性、QSA mask 构建以及
-   host 侧调度/拒绝采样）。后续方向：MoE 融合 kernel、HC 小 GEMV 与
-   `lora` 激活融合、host 与 target 执行重叠、图内多步/更深的 MTP 验证。
+   decode 段约 **38 tok/s**（k=1，TP8，greedy，32 token），距离单路
+   >100 tok/s 仍有约 2.6× 差距。主要受 target 图 **约 24.9 ms/step**
+   限制（已集成 masked TBE FA、AscendC GDN 前端+递推、HC combine+gate
+   与 MoE gate_up/down kernel；剩余热点是 MoE router/shared/topk、
+   HC 两个小线性、QSA mask 构建以及 host 侧调度/拒绝采样）。后续方向：
+   HC 小 GEMV 与 `lora` 激活融合、router/shared/topk 融合、host 与
+   target 执行重叠、图内多步/更深的 MTP 验证。
 10. **MTP greedy 分支非确定性**：MTP + 图路径下同一 prompt 重复运行仍可能出现
     "Germany is Berlin" / "Spain is Madrid" 等正确但非预期的分支翻转（详见 3.6.4）；
   旧非 MTP 也有类似近 tie 翻转，但 MTP 路径频率更高，根因尚未完全定位。

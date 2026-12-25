@@ -59,6 +59,7 @@ class _GraphBase:
         self._chunk_names: list[str] = []
         self._kept_chunks: list[list[torch.Tensor]] = []
         self._fused_hc_buffers: list[torch.Tensor] = []
+        self._fused_moe_buffers: list[torch.Tensor] = []
         self._last_modes: list[KeepOutputs] = []
         self._captured = False
         self._capture_stream_raw = 0
@@ -328,6 +329,7 @@ class SpecTargetGraphRunner(_GraphBase):
         self._init_fa()
         self._init_fused_gdn()
         self._init_fused_hc()
+        self._init_fused_moe()
 
     def _init_fa(self) -> None:
         self._fa = _fa910a.Fa910a.get()
@@ -788,6 +790,159 @@ class SpecTargetGraphRunner(_GraphBase):
         block_input, injection = self._hc_mix_from_normed(hc, xn)
         return hidden, block_input, injection
 
+    def _init_fused_moe(self) -> None:
+        self._fused_moe = None
+        self._fused_moe_meta: dict[int, dict[str, Any]] = {}
+        if os.environ.get("QWEN4_FUSED_MOE", "1") in ("", "0", "false", "False"):
+            return
+        fg = _fused_gdn.FusedGdn.get()
+        if fg is None or not getattr(fg, "has_moe", False):
+            return
+        T = self.T
+        H = int(self.hidden_size)
+        if (
+            self.dtype != torch.float16
+            or T > 16
+            or H <= 0
+            or (H & (H - 1)) != 0
+            or H % 128 != 0
+        ):
+            return
+        for i, layer in enumerate(self.text.layers):
+            moe = layer.mlp
+            try:
+                if moe.experts.int8:
+                    continue
+                K = int(moe.top_k)
+                I = int(moe.local_intermediate)
+                E = int(moe.num_experts)
+                if (
+                    E != 256
+                    or I != 64
+                    or K <= 0
+                    or T * K > 16
+                    or int(moe.hidden_size) != H
+                ):
+                    continue
+                gu = moe.experts.gate_up_proj
+                dn = moe.experts.down_proj
+                if gu.dtype != torch.float16 or dn.dtype != torch.float16:
+                    continue
+                if gu.shape != (E, 2 * I, H) or dn.shape != (E, H, I):
+                    continue
+                # Ensure the cached router/shared weight exists before capture.
+                moe._fused_router_shared_weight()
+                slots = fg.alloc_slots(2)
+                self._fused_moe_meta[i] = {
+                    "slots": slots,
+                    "gate_up": gu,
+                    "down": dn,
+                    "act": torch.zeros(
+                        T * K, I, dtype=torch.float16, device=self.device
+                    ),
+                    "out": torch.zeros(
+                        T, H, dtype=torch.float16, device=self.device
+                    ),
+                    "blocks_gu": T * K * (I // 16),
+                    "blocks_dn": T * (H // 128),
+                    "params_gu": torch.tensor(
+                        [T, K, I, H, 16],
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
+                    "params_dn": torch.tensor(
+                        [T, K, I, H, 128],
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
+                }
+            except Exception as exc:
+                print(
+                    f"[qwen4-fused-moe] layer {i} skipped: {exc}", flush=True
+                )
+                continue
+        if self._fused_moe_meta:
+            self._fused_moe = fg
+            st = self._fused_moe_meta[min(self._fused_moe_meta)]
+            print(
+                f"[qwen4-fused-moe] target T={T} "
+                f"layers={sorted(self._fused_moe_meta)} "
+                f"blocks_gu={st['blocks_gu']} "
+                f"blocks_dn={st['blocks_dn']}",
+                flush=True,
+            )
+
+    def _moe_forward_graph(
+        self, layer_idx: int, x: torch.Tensor
+    ) -> torch.Tensor:
+        moe = self.text.layers[layer_idx].mlp
+        meta = self._fused_moe_meta.get(layer_idx)
+        if (
+            meta is None
+            or self._fused_moe is None
+            or x.dtype != torch.float16
+            or x.shape[0] != self.T
+        ):
+            return moe(x)
+        fused_rs = F.linear(x, moe._fused_router_shared_weight())
+        if moe.shared_expert is not None:
+            logits, sg_logit, s_g, s_u = fused_rs.split(
+                [
+                    moe.num_experts,
+                    1,
+                    moe.local_shared_intermediate,
+                    moe.local_shared_intermediate,
+                ],
+                dim=-1,
+            )
+        else:
+            logits = fused_rs
+            sg_logit = s_g = s_u = None
+        logits = logits.float()
+        probs = torch.softmax(logits, dim=-1)
+        topk_w, topk_idx = torch.topk(probs, k=moe.top_k, dim=-1)
+        if moe.norm_topk_prob:
+            topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
+        if moe.routed_scaling_factor != 1.0:
+            topk_w = topk_w * moe.routed_scaling_factor
+        topk_w = topk_w.to(x.dtype)
+        ids_i32 = topk_idx.reshape(-1).to(torch.int32)
+        topk_w_flat = topk_w.reshape(-1).contiguous()
+        self._fused_moe_buffers.append(ids_i32)
+        self._fused_moe_buffers.append(topk_w_flat)
+        stream_ptr = int(getattr(self, "_capture_stream_raw", 0) or 0)
+        _fused_gdn.flush_task_queue(self.device)
+        self._fused_moe.launch_moe_gate_up(
+            int(meta["slots"][0]),
+            int(meta["blocks_gu"]),
+            int(x.data_ptr()),
+            int(ids_i32.data_ptr()),
+            int(meta["gate_up"].data_ptr()),
+            int(meta["act"].data_ptr()),
+            int(meta["params_gu"].data_ptr()),
+            stream_ptr,
+        )
+        self._fused_moe.launch_moe_down(
+            int(meta["slots"][1]),
+            int(meta["blocks_dn"]),
+            int(meta["act"].data_ptr()),
+            int(meta["down"].data_ptr()),
+            int(ids_i32.data_ptr()),
+            int(topk_w_flat.data_ptr()),
+            int(meta["out"].data_ptr()),
+            int(meta["params_dn"].data_ptr()),
+            stream_ptr,
+        )
+        acc = meta["out"]
+        if moe.shared_expert is not None:
+            sg = torch.sigmoid(sg_logit)
+            s_act = F.silu(s_g) * s_u
+            s_out = F.linear(
+                s_act, moe.shared_expert.down_proj.weight
+            )
+            acc = acc + s_out * sg
+        return self.tp.all_reduce(acc)
+
     # ---- state transfer -------------------------------------------------
     def mark_eager(self) -> None:
         self._needs_state_sync = True
@@ -1246,7 +1401,7 @@ class SpecTargetGraphRunner(_GraphBase):
         hidden_states, block_input, injection = self._hc_combine_and_mix(
             mlp_hc, hidden_states, attn_out, injection
         )
-        mlp_out = layer.mlp(block_input)
+        mlp_out = self._moe_forward_graph(i, block_input)
         return hidden_states, mlp_out, injection
 
     def _capture(self) -> None:

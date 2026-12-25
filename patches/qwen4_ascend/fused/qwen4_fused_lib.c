@@ -78,6 +78,27 @@ typedef struct {
 static hc_gate_mean_args_t g_hc_gate_args[FUSED_SLOT_MAX];
 static rtArgsEx_t g_hc_gate_rt_args[FUSED_SLOT_MAX];
 
+typedef struct {
+    void *x;
+    void *ids;
+    void *gate_up;
+    void *act;
+    void *params;
+} moe_gate_up_args_t;
+static moe_gate_up_args_t g_moe_gu_args[FUSED_SLOT_MAX];
+static rtArgsEx_t g_moe_gu_rt_args[FUSED_SLOT_MAX];
+
+typedef struct {
+    void *act;
+    void *down;
+    void *ids;
+    void *topk;
+    void *out;
+    void *params;
+} moe_down_args_t;
+static moe_down_args_t g_moe_down_args[FUSED_SLOT_MAX];
+static rtArgsEx_t g_moe_down_rt_args[FUSED_SLOT_MAX];
+
 int qwen4_fused_init(int force) {
     if (g_inited) return 0;
     aclError rc = aclInit(NULL);
@@ -239,6 +260,53 @@ int qwen4_hc_gate_mean_launch(
     a_args->out = out;
     a_args->params = params;
     rtArgsEx_t *ai = &g_hc_gate_rt_args[slot];
+    memset(ai, 0, sizeof(*ai));
+    ai->args = (void *)a_args;
+    ai->argsSize = (uint32_t)sizeof(*a_args);
+    ai->isNoNeedH2DCopy = 0;
+    return (int)rtKernelLaunchWithFlagV2(
+        (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);
+}
+
+int qwen4_moe_gate_up_launch(
+    void *hdl, const char *kernel_name, uint32_t num_blocks, int slot,
+    void *x, void *ids, void *gate_up, void *act, void *params,
+    void *stream) {
+    (void)kernel_name;
+    if (!hdl || slot < 0 || slot >= FUSED_SLOT_MAX) return -1;
+    const char *stub = find_stub(hdl);
+    if (!stub) return -1;
+    moe_gate_up_args_t *a_args = &g_moe_gu_args[slot];
+    a_args->x = x;
+    a_args->ids = ids;
+    a_args->gate_up = gate_up;
+    a_args->act = act;
+    a_args->params = params;
+    rtArgsEx_t *ai = &g_moe_gu_rt_args[slot];
+    memset(ai, 0, sizeof(*ai));
+    ai->args = (void *)a_args;
+    ai->argsSize = (uint32_t)sizeof(*a_args);
+    ai->isNoNeedH2DCopy = 0;
+    return (int)rtKernelLaunchWithFlagV2(
+        (const void *)stub, num_blocks, ai, NULL, (rtStream_t)stream, 0, NULL);
+}
+
+int qwen4_moe_down_launch(
+    void *hdl, const char *kernel_name, uint32_t num_blocks, int slot,
+    void *act, void *down, void *ids, void *topk, void *out, void *params,
+    void *stream) {
+    (void)kernel_name;
+    if (!hdl || slot < 0 || slot >= FUSED_SLOT_MAX) return -1;
+    const char *stub = find_stub(hdl);
+    if (!stub) return -1;
+    moe_down_args_t *a_args = &g_moe_down_args[slot];
+    a_args->act = act;
+    a_args->down = down;
+    a_args->ids = ids;
+    a_args->topk = topk;
+    a_args->out = out;
+    a_args->params = params;
+    rtArgsEx_t *ai = &g_moe_down_rt_args[slot];
     memset(ai, 0, sizeof(*ai));
     ai->args = (void *)a_args;
     ai->argsSize = (uint32_t)sizeof(*a_args);
