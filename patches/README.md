@@ -197,6 +197,25 @@ python scripts/install_qwen4_vllm.py
 - TP4 真 int8：801-token prompt 暖耗时 26.7 s→18.1 s（1.48×）；
   2 路并发首次 33.3→29.0 s、暖 14.4→11.8 s；T=1 decode 仍约 0.25 s/token。
 
+## Eager GDN front-end 融合（2026-12-26）
+
+- 新增 `fused/gdn_front_chunk_kernel.cpp`（`qwen4_gdn_front_chunk.o`）：
+  `params` 增加 `snap_tail`，`T` 直接传 `valid_T`，conv 状态只按有效 token
+  推进，尾部只写 `[snap_tail, CK-1, qkv_local]` 历史快照。
+- `fused_gdn.py::run_gdn_front_recur_chunk_eager`：一次
+  `flush_task_queue` 后在同一 stream 连续发射 front + recurrence 两个 CCE
+  kernel；params 设备张量在 `FusedGdn` 单例上跨层共享；`QWEN4_FUSED_GDN_FRONT=0`
+  可只关 front 融合。
+- `core.py::Qwen4GDN` fixed/legacy 路径接入 front+recur；成功后直接
+  `_rmsnorm_gated + out_proj`，跳过多层 torch 小算子。
+- 测试：`scripts/test_fused_gdn_layer.py` 覆盖 P=16/64、`qlen=10/6` 与
+  `64/33` 两段续写，front 开关两种路径均与 torch 对拍（valid out ≤3.82e-6、
+  state ≤2.18e-7、conv 快照 0、SSM 尾快照 ≤3.71e-7）。
+- TP4 真 int8：801-token 暖耗时 max_bt16 18.1→15.1 s、max_bt64
+  21.3→9.28 s；2 路并发暖 9.8 s（max_bt16）/11.8 s（max_bt64）；
+  T=1 decode 0.22–0.23 s/token。新 partial `valid_T` 首次仍有 ~8 s 冷编译
+  待定位。
+
 ## 备注
 
 - 模型文本配置通过 `scripts/prepare_qwen4_text_config.py` 生成（禁用 mRoPE）。

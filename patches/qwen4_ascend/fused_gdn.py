@@ -28,6 +28,7 @@ FUSED_KERNEL_DIR = os.environ.get(
 GDN_REC_KERNEL = "qwen4_gdn_recurrent"
 GDN_CHUNK_KERNEL = "qwen4_gdn_recurrent_chunk"
 GDN_FRONT_KERNEL = "qwen4_gdn_front"
+GDN_FRONT_CHUNK_KERNEL = "qwen4_gdn_front_chunk"
 HC_COMBINE_KERNEL = "qwen4_hc_combine_norm"
 HC_GATE_KERNEL = "qwen4_hc_gate_mean"
 MOE_GATE_UP_KERNEL = "qwen4_moe_gate_up"
@@ -178,6 +179,17 @@ class FusedGdn:
             )
             if fhdl:
                 self._front_hdl = fhdl
+        self._front_chunk_hdl = None
+        self._front_chunk_name = GDN_FRONT_CHUNK_KERNEL.encode()
+        front_chunk_obj = os.path.join(
+            FUSED_KERNEL_DIR, GDN_FRONT_CHUNK_KERNEL + ".o"
+        )
+        if os.path.exists(front_chunk_obj):
+            fchdl = self._lib.qwen4_fused_register(
+                front_chunk_obj.encode(), self._front_chunk_name
+            )
+            if fchdl:
+                self._front_chunk_hdl = fchdl
         self._next_slot = 1
 
         self._hc_combine_hdl = None
@@ -265,6 +277,13 @@ class FusedGdn:
     @property
     def has_gdn_chunk(self) -> bool:
         return self._chunk_hdl is not None
+
+    @property
+    def has_gdn_front_chunk(self) -> bool:
+        return (
+            self._front_chunk_hdl is not None
+            and self._chunk_hdl is not None
+        )
 
     @property
     def has_hc(self) -> bool:
@@ -419,6 +438,55 @@ class FusedGdn:
             raise RuntimeError(
                 f"qwen4_gdn_front_launch(slot={slot}, blocks={blocks}) "
                 f"failed: {rc}"
+            )
+
+    def launch_gdn_front_chunk(
+        self,
+        slot: int,
+        blocks: int,
+        qkv_ptr: int,
+        a_ptr: int,
+        b_ptr: int,
+        conv_w_t_ptr: int,
+        dt_bias_ptr: int,
+        a_neg_ptr: int,
+        conv_state_ptr: int,
+        snap_conv_ptr: int,
+        q_out_ptr: int,
+        k_out_ptr: int,
+        v_out_ptr: int,
+        decay_ptr: int,
+        beta_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        if self._front_chunk_hdl is None:
+            raise RuntimeError("qwen4_gdn_front_chunk kernel is not loaded")
+        rc = self._lib.qwen4_gdn_front_launch(
+            ctypes.c_void_p(self._front_chunk_hdl),
+            self._front_chunk_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(qkv_ptr),
+            ctypes.c_void_p(a_ptr),
+            ctypes.c_void_p(b_ptr),
+            ctypes.c_void_p(conv_w_t_ptr),
+            ctypes.c_void_p(dt_bias_ptr),
+            ctypes.c_void_p(a_neg_ptr),
+            ctypes.c_void_p(conv_state_ptr),
+            ctypes.c_void_p(snap_conv_ptr),
+            ctypes.c_void_p(q_out_ptr),
+            ctypes.c_void_p(k_out_ptr),
+            ctypes.c_void_p(v_out_ptr),
+            ctypes.c_void_p(decay_ptr),
+            ctypes.c_void_p(beta_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_gdn_front_chunk_launch(slot={slot}, "
+                f"blocks={blocks}) failed: {rc}"
             )
 
     def launch_hc_combine_norm(
@@ -743,6 +811,23 @@ def get_fused_gdn_chunk():
     return fg
 
 
+def get_fused_gdn_front_chunk():
+    """Return the FusedGdn singleton when both chunk kernels are available."""
+    if os.environ.get("QWEN4_FUSED_GDN", "1") in ("", "0", "false", "False"):
+        return None
+    if os.environ.get("QWEN4_FUSED_GDN_FRONT", "1") in (
+        "",
+        "0",
+        "false",
+        "False",
+    ):
+        return None
+    fg = FusedGdn.get()
+    if fg is None or not getattr(fg, "has_gdn_front_chunk", False):
+        return None
+    return fg
+
+
 def run_gdn_recurrent_chunk_eager(
     gdn,
     q: torch.Tensor,
@@ -798,17 +883,21 @@ def run_gdn_recurrent_chunk_eager(
         cache["snap"] = {}
         cache["o"] = {}
         cache["slot"] = fg.alloc_slots(1)[0]
-    params_key = (T, valid_T, snap_tail)
-    params = cache["params"].get(params_key)
+    param_cache = getattr(fg, "_gdn_chunk_param_cache", None)
+    if param_cache is None:
+        param_cache = {}
+        fg._gdn_chunk_param_cache = param_cache
+    params_key = (T, HV, V, K, valid_T, snap_tail)
+    params = param_cache.get(params_key)
     if params is None:
-        if len(cache["params"]) >= 64:
-            cache["params"].clear()
+        if len(param_cache) >= 256:
+            param_cache.clear()
         params = torch.tensor(
             [T, HV, V, K, snap_tail, valid_T],
             dtype=torch.int32,
             device=dev,
         )
-        cache["params"][params_key] = params
+        param_cache[params_key] = params
     snap = cache["snap"].get(snap_tail)
     if snap is None:
         if len(cache["snap"]) >= 16:
@@ -855,11 +944,267 @@ def run_gdn_recurrent_chunk_eager(
     return o, snap
 
 
+def run_gdn_front_recur_chunk_eager(
+    gdn,
+    qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    conv_state: torch.Tensor,
+    ssm: torch.Tensor,
+    T_buf: int,
+    valid_T: int,
+    snap_tail: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Run fused GDN front-end + recurrence for one chunk on the NPU stream.
+
+    ``qkv`` is the (possibly strided) ``[T_buf, qkv_local]`` projection view,
+    ``a``/``b`` are the ``[T_buf, HV]`` gate projections, and
+    ``conv_state``/``ssm`` are updated in place.  Only the first
+    ``valid_T`` rows are valid; the front-end and recurrence kernels are both
+    launched with runtime ``T=valid_T``.  Returns ``(o, snap_conv, snap_ssm,
+    tail)`` where ``o`` has ``T_buf`` rows (padding rows are left untouched).
+    """
+    fg = get_fused_gdn_front_chunk()
+    if fg is None:
+        raise RuntimeError("fused GDN front+chunk kernels are not available")
+    T_buf = int(T_buf)
+    valid_T = max(0, min(int(valid_T), T_buf))
+    if valid_T <= 0:
+        raise RuntimeError("valid_T must be positive")
+    n_k = int(gdn.local_k_heads)
+    n_v = int(gdn.local_v_heads)
+    K = int(gdn.head_k_dim)
+    V = int(gdn.head_v_dim)
+    CK = int(gdn.conv_kernel)
+    C = int(gdn.qkv_local)
+    if K != 128 or V != 128 or CK > 8 or n_v % n_k != 0 or n_k <= 0:
+        raise RuntimeError(
+            f"unsupported fused GDN front geometry K={K} V={V} "
+            f"CK={CK} n_k={n_k} n_v={n_v}"
+        )
+    if valid_T * n_v > 2048:
+        raise RuntimeError(
+            f"unsupported fused GDN front lanes valid_T={valid_T} n_v={n_v}"
+        )
+    tail = max(0, min(int(snap_tail), valid_T))
+    dev = qkv.device
+    if qkv.dtype != torch.float16 or a.dtype != torch.float16 or b.dtype != torch.float16:
+        raise RuntimeError("fused GDN front expects fp16 qkv/a/b")
+    if conv_state.dtype != torch.float16 or not conv_state.is_contiguous():
+        raise RuntimeError("fused GDN conv_state must be contiguous fp16")
+    if not ssm.is_contiguous():
+        raise RuntimeError("fused GDN state must be contiguous")
+    if not (qkv.dim() == 2 and qkv.shape[1] == C and qkv.shape[0] >= T_buf):
+        raise RuntimeError(
+            f"qkv shape {tuple(qkv.shape)} does not match C={C} T_buf={T_buf}"
+        )
+    if qkv.stride(1) != 1:
+        raise RuntimeError("qkv last dimension must be contiguous")
+    if a.shape[0] < T_buf or b.shape[0] < T_buf:
+        raise RuntimeError("a/b rows must cover T_buf")
+    lanes = valid_T * n_v
+    lanes_pad = max(16, ((lanes + 15) // 16) * 16)
+    max_lanes = max(16, ((T_buf * n_v + 15) // 16) * 16)
+    if lanes_pad > max_lanes or max_lanes > 2048:
+        raise RuntimeError(
+            f"unsupported fused GDN front lanes lanes_pad={lanes_pad} "
+            f"max_lanes={max_lanes}"
+        )
+    blocks_front = 2 * n_k + n_v
+    blocks_rec, rows = choose_launch_blocks(n_v, V, 32)
+    if rows < 8 or blocks_rec % n_v != 0:
+        raise RuntimeError(
+            f"unsupported fused GDN recurrence split blocks={blocks_rec} "
+            f"rows={rows}"
+        )
+    qkv_stride = int(qkv.stride(0))
+    geo = (n_k, n_v, K, V, CK, C)
+    param_cache = getattr(fg, "_gdn_front_param_cache", None)
+    if param_cache is None:
+        param_cache = {}
+        fg._gdn_front_param_cache = param_cache
+    cache = getattr(gdn, "_fused_front_cache", None)
+    if cache is None:
+        cache = {}
+        gdn._fused_front_cache = cache
+    if cache.get("geo") != geo:
+        cache.clear()
+        cache["geo"] = geo
+        cache["slots"] = fg.alloc_slots(2)
+        cache["bufs"] = {}
+        cache["conv_w_ver"] = None
+    w_ver = gdn.conv1d.weight._version
+    if cache.get("conv_w_ver") != w_ver or "conv_w_t" not in cache:
+        cache["conv_w_t"] = (
+            gdn.conv1d.weight.reshape(C, CK).t().contiguous()
+        )
+        cache["conv_w_ver"] = w_ver
+    bufs = cache["bufs"].get(T_buf)
+    if bufs is None:
+        if len(cache["bufs"]) >= 8:
+            cache["bufs"].clear()
+        dt32 = (
+            gdn._dt_bias32()
+            .detach()
+            .to("cpu")
+            .view(1, n_v)
+            .repeat(T_buf, 1)
+            .reshape(-1)
+        )
+        an32 = (
+            gdn._a_neg()
+            .detach()
+            .to("cpu")
+            .view(1, n_v)
+            .repeat(T_buf, 1)
+            .reshape(-1)
+        )
+        dt = torch.zeros(max_lanes, dtype=torch.float32)
+        an = torch.zeros(max_lanes, dtype=torch.float32)
+        dt[: dt32.numel()] = dt32
+        an[: an32.numel()] = an32
+        bufs = {
+            "dt": dt.to(dev),
+            "an": an.to(dev),
+            "q": torch.empty(
+                T_buf, n_v, K, dtype=torch.float32, device=dev
+            ),
+            "k": torch.empty(
+                T_buf, n_v, K, dtype=torch.float32, device=dev
+            ),
+            "v": torch.empty(
+                T_buf, n_v, V, dtype=torch.float16, device=dev
+            ),
+            "decay": torch.empty(
+                T_buf, n_v, dtype=torch.float32, device=dev
+            ),
+            "beta": torch.empty(
+                T_buf, n_v, dtype=torch.float32, device=dev
+            ),
+            "o": torch.zeros(
+                T_buf, n_v, V, dtype=torch.float32, device=dev
+            ),
+            "params_front": {},
+            "params_recur": {},
+            "snap_conv": {},
+            "snap_ssm": {},
+        }
+        cache["bufs"][T_buf] = bufs
+    a_c = a[:T_buf].contiguous()
+    b_c = b[:T_buf].contiguous()
+    if a_c.numel() < max_lanes:
+        pad_a = torch.zeros(max_lanes, dtype=a.dtype, device=dev)
+        pad_a[: a_c.numel()].copy_(a_c.reshape(-1))
+        a_c = pad_a
+    if b_c.numel() < max_lanes:
+        pad_b = torch.zeros(max_lanes, dtype=b.dtype, device=dev)
+        pad_b[: b_c.numel()].copy_(b_c.reshape(-1))
+        b_c = pad_b
+    pf_key = (geo, "f", valid_T, tail, lanes_pad, qkv_stride)
+    pf = param_cache.get(pf_key)
+    if pf is None:
+        if len(param_cache) >= 256:
+            param_cache.clear()
+        pf = torch.tensor(
+            [
+                valid_T,
+                n_k,
+                n_v,
+                K,
+                V,
+                CK,
+                C,
+                lanes_pad,
+                qkv_stride,
+                tail,
+            ],
+            dtype=torch.int32,
+            device=dev,
+        )
+        param_cache[pf_key] = pf
+    pr_key = (geo, "r", valid_T, tail)
+    pr = param_cache.get(pr_key)
+    if pr is None:
+        if len(param_cache) >= 256:
+            param_cache.clear()
+        pr = torch.tensor(
+            [valid_T, n_v, V, K, tail, valid_T],
+            dtype=torch.int32,
+            device=dev,
+        )
+        param_cache[pr_key] = pr
+    snap_conv = bufs["snap_conv"].get(tail)
+    if snap_conv is None:
+        if len(bufs["snap_conv"]) >= 16:
+            bufs["snap_conv"].clear()
+        snap_conv = torch.empty(
+            max(1, tail),
+            CK - 1,
+            C,
+            dtype=torch.float16,
+            device=dev,
+        )
+        bufs["snap_conv"][tail] = snap_conv
+    snap_ssm = bufs["snap_ssm"].get(tail)
+    if snap_ssm is None:
+        if len(bufs["snap_ssm"]) >= 16:
+            bufs["snap_ssm"].clear()
+        snap_ssm = torch.empty(
+            max(1, tail),
+            n_v,
+            V,
+            K,
+            dtype=torch.float32,
+            device=dev,
+        )
+        bufs["snap_ssm"][tail] = snap_ssm
+    flush_task_queue(dev)
+    stream = int(torch.npu.current_stream(dev).npu_stream)
+    front_slot, rec_slot = cache["slots"]
+    fg.launch_gdn_front_chunk(
+        int(front_slot),
+        int(blocks_front),
+        int(qkv.data_ptr()),
+        int(a_c.data_ptr()),
+        int(b_c.data_ptr()),
+        int(cache["conv_w_t"].data_ptr()),
+        int(bufs["dt"].data_ptr()),
+        int(bufs["an"].data_ptr()),
+        int(conv_state.data_ptr()),
+        int(snap_conv.data_ptr()),
+        int(bufs["q"].data_ptr()),
+        int(bufs["k"].data_ptr()),
+        int(bufs["v"].data_ptr()),
+        int(bufs["decay"].data_ptr()),
+        int(bufs["beta"].data_ptr()),
+        int(pf.data_ptr()),
+        stream,
+    )
+    fg.launch_gdn_recurrent_chunk(
+        int(rec_slot),
+        int(blocks_rec),
+        int(bufs["q"].data_ptr()),
+        int(bufs["k"].data_ptr()),
+        int(bufs["v"].data_ptr()),
+        int(bufs["decay"].data_ptr()),
+        int(bufs["beta"].data_ptr()),
+        int(ssm.data_ptr()),
+        int(snap_ssm.data_ptr()),
+        int(bufs["o"].data_ptr()),
+        int(pr.data_ptr()),
+        stream,
+    )
+    gdn._last_fused_front = (T_buf, valid_T, tail)
+    return bufs["o"], snap_conv, snap_ssm, tail
+
+
 __all__ = [
     "FusedGdn",
     "FusedGdnUnavailable",
     "flush_task_queue",
     "choose_launch_blocks",
     "get_fused_gdn_chunk",
+    "get_fused_gdn_front_chunk",
     "run_gdn_recurrent_chunk_eager",
+    "run_gdn_front_recur_chunk_eager",
 ]

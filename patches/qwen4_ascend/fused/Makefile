@@ -40,6 +40,7 @@ CCEC_FLAGS := -O3 -std=c++17 --cce-aicore-lang --cce-aicore-arch=dav-c100 \
 
 all: libqwen4_fused.so kernels/qwen4_gdn_recurrent.o \
      kernels/qwen4_gdn_recurrent_chunk.o kernels/qwen4_gdn_front.o \
+     kernels/qwen4_gdn_front_chunk.o \
      kernels/qwen4_hc_combine_norm.o kernels/qwen4_hc_gate_mean.o \
      kernels/qwen4_moe_gate_up.o kernels/qwen4_moe_down.o \
      kernels/qwen4_int8_prep.o kernels/qwen4_moe_int8_gate_up.o \
@@ -58,6 +59,10 @@ kernels/qwen4_gdn_recurrent_chunk.o: gdn_recurrent_chunk_kernel.cpp
 	$(CCEC) $(CCEC_FLAGS) $(ASC_INC) -c $< -o $@
 
 kernels/qwen4_gdn_front.o: gdn_front_kernel.cpp
+	@mkdir -p kernels
+	$(CCEC) $(CCEC_FLAGS) $(ASC_INC) -c $< -o $@
+
+kernels/qwen4_gdn_front_chunk.o: gdn_front_chunk_kernel.cpp
 	@mkdir -p kernels
 	$(CCEC) $(CCEC_FLAGS) $(ASC_INC) -c $< -o $@
 

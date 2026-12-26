@@ -1064,6 +1064,81 @@ P=16 就会占 ~240 MiB/rank）。
     主要收益在 T>1 的 prefill/验证 chunk，不能替代解码图或 batched decode
     内核。
 
+### 3.16 GDN front-end（conv+SiLU+L2Norm+gates）合并进 eager 融合路径（2026-12-26）
+
+**动机**：3.15 只融合了 GDN 递推，每层仍要跑 torch 的 depthwise conv、
+SiLU、q/k L2 norm、head repeat、softmax/sigmoid 门控等一批小算子；图路径
+原本已有 `qwen4_gdn_front`，但不支持 chunk 尾快照，且只允许 `T*HV<=64`。
+此外，eager 启动器按层缓存 `params` 设备张量时，每个新的 `valid_T` 会在每层
+首次创建张量并触发同步，实测会让 `gdn_recur` 在首层出现 6–8 s 同步等待。
+
+**实现**：
+
+- 新增 `fused/gdn_front_chunk_kernel.cpp`（`qwen4_gdn_front_chunk.o`，与图
+  路径 `qwen4_gdn_front` 独立）：
+  - `params=[T,n_k,n_v,K,V,CK,C,lanes_pad,qkv_stride,snap_tail]`，其中 `T`
+    直接传 `valid_T`，固定 prefill 的 padding 行不再进入 kernel；
+  - conv 状态按 `valid_T` 个 token 推进，`snap_conv` 只写尾部 `snap_tail`
+    个 token 的 `[snap_tail, CK-1, qkv_local]` 历史窗口；
+  - 其余计算复用图路径 front kernel（128 通道/block，Q/K/V head 映射、
+    L2 norm、gate decay/beta）。
+- `fused_gdn.py`：
+  - 注册 front chunk kernel；新增 `has_gdn_front_chunk`、
+    `launch_gdn_front_chunk`、`get_fused_gdn_front_chunk` 和
+    `run_gdn_front_recur_chunk_eager`。每层只做一次
+    `flush_task_queue`，随后在同一 stream 连续发射 front + recurrence 两个
+    CCE kernel；输出 `o`、尾部 conv/SSM 快照和原地更新的
+    `conv_state/ssm`；
+  - 每个 `FusedGdn` 单例共享一份 `params_front/params_recur` 设备张量缓存
+    （`valid_T/tail/lanes/qkv_stride` 相同时所有 GDN 层复用），避免每层
+    重复 H2D 同步；逐层缓存 conv 权重转置、`dt_bias/a_neg` 重复 pad、
+    q/k/v/decay/beta/o/snap 临时 buffer；
+  - 几何条件：`K=V=128`、`conv_kernel<=8`、`n_v % n_k == 0`、
+    `valid_T*n_v<=2048`、`2*n_k+n_v<=64`；不满足时回退 3.15/原 torch 路径；
+    `QWEN4_FUSED_GDN_FRONT=0` 可单独关闭 front 融合。
+- `core.py::Qwen4GDN`：fixed prefill 与 legacy 多请求路径在拿到
+  `qkv/z/a/b` 投影后，先尝试 front+recur 融合；成功后直接做
+  `_rmsnorm_gated + out_proj` 并写回输出/尾部快照，跳过原先的 conv、
+  L2 norm、gate 和递推准备。legacy 路径每个请求分别调用（decode T=1 也
+  走该融合）。
+
+**验证**：
+
+- `scripts/test_fused_gdn_layer.py` 扩展为 `P=16, qlen=10/6` 和
+  `P=64, qlen=64/33` 两组两段续写，分别对比 torch、仅递推融合
+  （`FRONT=0`）、front+递推融合（`FRONT=1`）的输出、最终 conv/SSM 状态与
+  尾部快照：
+  - P=16：valid out 1.91e-6、state 2.16e-7、conv **0**、尾快照
+    conv **0** / ssm ≤2.54e-7；
+  - P=64：valid out 3.82e-6、state 2.18e-7、conv **0**、尾快照
+    conv **0** / ssm ≤3.71e-7；
+  - `_last_fused_front==(P,q2,2)` 确认实际走 front+recur；PASS。
+- **TP4 真 int8 服务，MAX_BATCHED_TOKENS=16**（`SPEC_CONFIG=0
+  GRAPH_DECODE=0 QWEN4_910A_PACK_INT8_EAGER=1 QWEN4_FUSED_GDN=1
+  QWEN4_FUSED_GDN_FRONT=1`，拆分前向开启）：
+  - 启动 profile（2 请求 T=16 全 prefill）27.5 s，较 3.15 的 42.4 s 降低；
+  - 短请求 T=5 prefill forward 0.62–0.73 s（单 rank 偶发 1.37 s），
+    较 3.15 的 0.64–0.94 s 略降；T=1 decode 由 0.25 降到 **0.22–0.23
+    s/token**；
+  - 801-token prompt：首次 **17.5 s**、暖 **15.1 s**（3.15 为 22.8/18.1 s，
+    3.14 为 58.4/21.3 s；相对 3.15 暖耗时再降 ~17%）；
+  - 2 路并发（106/121 token + 16 decode）：首次 **26.9 s**、暖 **9.8 s**
+    （3.15 为 29.0/11.8 s；拆分无融合为 33.3/14.4 s），两路输出正确。
+- **TP4 真 int8 服务，MAX_BATCHED_TOKENS=64**：
+  - 801-token prompt：首次 **42.2 s**、暖 **9.28 s**（3.15 为
+    58.4/21.3 s，暖耗时降 **2.3×**），输出正确；
+  - 2 路并发：首次 79.6 s（包含首次单请求 P=64 和 split P=32/64 的冷编译，
+    见下），暖 **11.8 s**；共享 params 缓存前同配置暖跑约 50 s；
+  - T=64 单 chunk profile（暖，~0.49 s）：`gdn_recur≈23–33 ms/30 层`
+    （约 1 ms/层，已从主要瓶颈降到 ~5%），`moe_total≈275 ms/40 层`
+    （约 56%），`attn_qsa≈80–126 ms/10 层`（~18–24%），
+    `attn_hc≈32 ms/40`。下一步 GDN 已不是首要瓶颈，MoE/HC/QSA 才是。
+- 仍观察到的冷启动问题：此前未出现过的 partial `valid_T`（如 P=64 的
+  `valid_T=57/47`）首次前向仍可能慢约 8 s，profile 表现在首个 GDN 层的
+  `flush_task_queue` 等待上，warm 后同一 `valid_T` 为 ~0.5 s；共享 params
+  缓存后该现象仍存在，推测是其他层某个 q_len 相关 TBE 形状的首次编译被
+  同步点放大，后续需要用编译/执行 tracing 进一步定位并预热。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度首次编译：已解决（2026-12-25，见 3.12）**：GDN/QSA/PLE

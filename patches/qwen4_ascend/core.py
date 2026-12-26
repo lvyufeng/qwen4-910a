@@ -757,6 +757,32 @@ class Qwen4GDN(nn.Module):
             return None
         return fg
 
+    def _fused_front_provider(self, x: torch.Tensor):
+        """Return the fused GDN front-end+recurrence provider when usable."""
+        if x.dtype != torch.float16 or x.device.type != "npu":
+            return None
+        if os.environ.get("QWEN4_FUSED_GDN_EAGER", "1") in (
+            "",
+            "0",
+            "false",
+            "False",
+        ):
+            return None
+        if (
+            self.head_k_dim != 128
+            or self.head_v_dim != 128
+            or self.conv_kernel > 8
+            or self.local_v_heads % self.local_k_heads != 0
+        ):
+            return None
+        if 2 * self.local_k_heads + self.local_v_heads > 64:
+            return None
+        try:
+            from .fused_gdn import get_fused_gdn_front_chunk
+        except Exception:
+            return None
+        return get_fused_gdn_front_chunk()
+
     def reset_state(self, slot: int | None = None) -> None:
         if slot is None:
             self._states.clear()
@@ -800,6 +826,7 @@ class Qwen4GDN(nn.Module):
 
         num_reqs = len(computed_cpu)
         slots = _slot_ids(num_reqs, state_slots)
+        front = self._fused_front_provider(x)
         for req in range(num_reqs):
             start = int(qsl_cpu[req])
             end = int(qsl_cpu[req + 1])
@@ -839,6 +866,46 @@ class Qwen4GDN(nn.Module):
                         state = [snap[0].clone(), snap[1].clone()]
                         self._states[slot] = state
             conv_state, ssm = state
+
+            front_snap_tail = _snapshot_tail()
+            front_tail = min(front_snap_tail, q_len)
+            if (
+                front is not None
+                and q_len * self.local_v_heads <= 2048
+                and q_len <= 2048
+            ):
+                from .fused_gdn import run_gdn_front_recur_chunk_eager
+
+                o, snap_conv, snap_ssm, ntail = (
+                    run_gdn_front_recur_chunk_eager(
+                        self,
+                        qkv[start:end],
+                        a[start:end],
+                        b[start:end],
+                        conv_state,
+                        ssm,
+                        q_len,
+                        q_len,
+                        front_tail,
+                    )
+                )
+                r_snapshots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                for i in range(ntail):
+                    t = q_len - ntail + i
+                    r_snapshots[comp + t] = (
+                        snap_conv[i].clone(),
+                        snap_ssm[i].clone(),
+                    )
+                self._snapshots[slot] = r_snapshots
+                self._state_pos[slot] = comp + q_len
+                z_s = z[start:end].view(
+                    q_len, self.local_v_heads, self.head_v_dim
+                )
+                o_norm = self._rmsnorm_gated(o, z_s, self.norm.weight)
+                out[start:end] = F.linear(
+                    o_norm.reshape(q_len, -1), self.out_proj.weight
+                )
+                continue
 
             # causal depthwise conv over the chunk (with rolling state)
             if pa:
@@ -1024,6 +1091,55 @@ class Qwen4GDN(nn.Module):
                     state = [snap[0].clone(), snap[1].clone()]
                     self._states[req] = state
         conv_state, ssm = state
+
+        # Fused front-end (conv+SiLU+L2 norm+gates) + recurrence for the
+        # common real-model geometry.  This removes the per-layer torch ops
+        # and keeps only two CCE launches per GDN layer.
+        front = self._fused_front_provider(x)
+        front_snap_tail = _snapshot_tail()
+        front_tail = min(front_snap_tail, q_len)
+        if (
+            front is not None
+            and P * self.local_v_heads <= 2048
+            and q_len * self.local_v_heads <= 2048
+        ):
+            from .fused_gdn import run_gdn_front_recur_chunk_eager
+
+            t_front = time.perf_counter() if pa else 0.0
+            o, snap_conv, snap_ssm, ntail = (
+                run_gdn_front_recur_chunk_eager(
+                    self,
+                    qkv,
+                    a,
+                    b,
+                    conv_state,
+                    ssm,
+                    P,
+                    q_len,
+                    front_tail,
+                )
+            )
+            f_snapshots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            for i in range(ntail):
+                t = q_len - ntail + i
+                f_snapshots[comp + t] = (
+                    snap_conv[i].clone(),
+                    snap_ssm[i].clone(),
+                )
+            self._snapshots[req] = f_snapshots
+            self._state_pos[req] = comp + q_len
+            if pa:
+                _prof_add("gdn_recur", time.perf_counter() - t_front)
+            z_s = z.view(P, self.local_v_heads, self.head_v_dim)
+            if pa:
+                t_out = time.perf_counter()
+            o_norm = self._rmsnorm_gated(o, z_s, self.norm.weight)
+            y_out = F.linear(o_norm.reshape(P, -1), self.out_proj.weight)
+            out = torch.zeros_like(x)
+            out[:P] = y_out
+            if pa:
+                _prof_add("gdn_out", time.perf_counter() - t_out)
+            return self.tp.all_reduce(out)
 
         if pa:
             t_conv = time.perf_counter()

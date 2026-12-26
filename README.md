@@ -245,6 +245,10 @@ qwen4-910a/
   2026-12-26 后续把 AscendC 分块 GDN 递推内核接入 eager 路径（P=16/64
   固定 chunk + 尾快照），801-token prompt 暖耗时降至 **18.1 s**（1.48×），
   2 路并发首次 29.0 s、暖 11.8 s；单请求 T=1 decode 仍约 0.25 s/token；
+  再接入融合 GDN front-end（conv+SiLU+L2 norm+gates），801-token 暖耗时
+  在 `MAX_BATCHED_TOKENS=16` 降至 **15.1 s**、`=64` 降至 **9.28 s**，
+  2 路并发暖 9.8–11.8 s，T=1 decode 约 0.22 s/token；新 partial
+  `valid_T` 的首次 ~8 s 冷编译仍是待定位项；
   距离 1M 多路并发仍缺 TBE/TIK 可变长 FA + paged KV、CCE 大 chunk GDN、
   多请求固定路径/batched decode 与 KV 分片/offload（详见
   `docs/implementation.md` 3.13）。
