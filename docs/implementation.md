@@ -999,6 +999,71 @@ GRAPH_DECODE=0 QWEN4_910A_PACK_INT8_EAGER=1 QWEN4_910A_DEBUG=1`）：
 eager 路径离 batched graph/TBE 内核仍有数量级差距。下一步应把“固定 slot +
 batched decode”下沉到内核，而不是继续在 wrapper 拆 batch。
 
+### 3.15 Eager 路径接入 AscendC 分块 GDN 递推内核（2026-12-26）
+
+**动机**：eager 长上下文/多请求路径里，30 个 GDN 层的递推仍是 Python
+逐 token 循环（每个 token 4 次 bmm + 状态乘加），P=16 prefill 每 chunk
+约 0.53 s，其中 GDN 递推占大头；已有 AscendC `qwen4_gdn_recurrent`
+（图路径使用）支持运行时 T，但只接受 `T*HV<=64`（decay/beta UB 固定
+64 float）且为每个 token 写整份 `[T,HV,V,K]` 快照（TP4 约 15 MiB/rank/token，
+P=16 就会占 ~240 MiB/rank）。
+
+**实现**：
+
+- 新增 `fused/gdn_recurrent_chunk_kernel.cpp`（符号
+  `qwen4_gdn_recurrent_chunk`，与图路径旧 kernel 完全独立，旧 kernel 不动）：
+  - `params=[T,HV,V,K,snap_tail,valid_T]`；decay/beta UB 扩到 2048 float
+    （支持 `T*HV<=2048`，覆盖 P=64、TP4 `HV=8`，以及 TP2/TP1 的更大 HV）；
+  - 只对最后 `snap_tail` 个**有效 token** 写状态快照，布局
+    `[snap_tail,HV,V,K]`；padding 行 `decay=1,beta=0`，状态不变，满足固定
+    bucket prefill 的 `T=P, valid_T=q_len` 语义；
+  - 其余计算与旧 kernel 一致（K=128 两段 64 reduce；按 V 行拆 block；
+    输出 `o[T,HV,V]`；状态原地更新）。
+- `fused_gdn.py`：注册 chunk kernel，提供 `has_gdn_chunk`、
+  `launch_gdn_recurrent_chunk`、`get_fused_gdn_chunk` 和
+  `run_gdn_recurrent_chunk_eager`；eager 启动器按层缓存 `params`/`snap`/`o`
+  buffer，复用 launch slot，按 `choose_launch_blocks` 选择最多 32 blocks；
+  几何不满足（非 NPU、非 fp16、K!=128、V%16、T*HV>2048）时返回 None，
+  回退原 torch 实现。开关：`QWEN4_FUSED_GDN_EAGER=0`（默认 1）或
+  `QWEN4_FUSED_GDN=0`（全局）关闭。
+- `core.py::Qwen4GDN`：fixed prefill 与 legacy 多请求路径在准备好
+  q/k/v/decay/beta 后调用 chunk kernel；fixed 路径传 `T=P, valid_T=q_len`
+  （padding 行 g=0/beta=0），legacy 路径传 `T=valid_T=q_len`；只对末尾
+  `min(snap_tail,q_len)` 个 token 生成 conv/SSM 回滚快照（conv 仍由 torch
+  从 `xin` 取，SSM 由 kernel snapshot clone）。数值/状态/快照语义与 torch
+  路径对齐。
+
+**验证**：
+
+- `scripts/test_fused_gdn_chunk.py`（NPU，独立 kernel）：
+  - T=16/valid=10/tail=2/HV=8：state 1.86e-8、o 5.96e-8、snap 2.98e-8；
+  - T=16/valid=16/HV=8：state 2.98e-8、o 5.96e-8、snap 3.73e-8；
+  - T=64/valid=64/HV=8：state 2.98e-8、o 4.47e-8、snap 2.98e-8；
+  - T=16/HV=4：state 1.49e-8、o 5.96e-8、snap 2.24e-8；PASS。
+- `scripts/test_fused_gdn_layer.py`（NPU，直接构造 `Qwen4GDN`，K=V=128、
+  HV=8、P=16，两段 q_len=10/6 带续写）：融合路径 vs torch 路径
+  valid out 1.91e-6、state 2.21e-7、conv **0**、尾快照 conv **0** /
+  ssm ≤4.93e-7；`_last_fused_chunk==(16,6,2)` 确认实际走了融合内核；PASS。
+- CPU 回归：`tests/test_longctx_qsa.py`、`tests/test_prefill_fixed.py`、
+  `tests/test_core.py --device cpu --dtype float32` 全部 PASS（CPU 上几何
+  不满足，自动走原 torch 路径，数值未变）。
+- **TP4 真 int8 服务**（`MAX_MODEL_LEN=2048 MAX_NUM_SEQS=2
+  MAX_BATCHED_TOKENS=16 SPEC_CONFIG=0 GRAPH_DECODE=0
+  QWEN4_910A_PACK_INT8_EAGER=1 QWEN4_FUSED_GDN=1
+  QWEN4_FUSED_GDN_EAGER=1 QWEN4_910A_DEBUG=1`，拆分前向开启）：
+  - 801-token prompt：首次 **22.8 s**，重复 **18.1 s**（此前无融合
+    26.7 s，提升约 **1.48×**），输出正确（`" The quick brown fox jumps
+    over the lazy"`）；
+  - 短请求 T=5：profile 已预编译 P=16，prefill forward **0.64–0.94 s**
+    （此前约 1.3 s），端到端首请求 14.4 s（启动/调度开销仍占大头）；
+  - 2 路并发（106/121 token + 16 decode）：首次 **29.0 s**（拆分无融合
+    33.3 s，旧 legacy 75–77 s），重复 **11.8 s**（拆分无融合 14.4 s，
+    旧 legacy 10–12 s），两路输出均正确；
+  - 单请求 T=1 decode 仍约 **0.25 s/token**：每层一个 CCE kernel 加一次
+    `flush_task_queue` 同步，eager 下与逐 token torch 开销相当；GDN 融合
+    主要收益在 T>1 的 prefill/验证 chunk，不能替代解码图或 batched decode
+    内核。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度首次编译：已解决（2026-12-25，见 3.12）**：GDN/QSA/PLE

@@ -181,6 +181,22 @@ python scripts/install_qwen4_vllm.py
 - `tests/test_longctx_qsa.py` 增加固定 `P=64` 分块对拍（200 tokens，
   maxdiff 1.19e-7）。
 
+## Eager 分块 GDN 递推内核（2026-12-26）
+
+- 新增 `fused/gdn_recurrent_chunk_kernel.cpp`（`qwen4_gdn_recurrent_chunk.o`），
+  与图路径的 `qwen4_gdn_recurrent` 独立：支持 `T*HV<=2048`、`params`
+  增加 `snap_tail/valid_T`，只对末尾有效 token 写 SSM 回滚快照；固定
+  prefill 的 padding 行用 `decay=1,beta=0` 保持状态不变。
+- `core.py::Qwen4GDN` 的 fixed/legacy 路径在 NPU+fp16、K=128、
+  `V%16==0`、`T*HV<=2048` 时自动走该内核并保持 torch 回退路径；
+  `QWEN4_FUSED_GDN_EAGER=0` 或 `QWEN4_FUSED_GDN=0` 可关闭。
+- 测试：`python scripts/test_fused_gdn_chunk.py`（独立 kernel，
+  state/o/snap 误差 ≤5.96e-8）；`python scripts/test_fused_gdn_layer.py`
+  （直接构造 `Qwen4GDN` K=V=128/HV=8，P=16 两段续写，融合 vs torch
+  valid out 1.91e-6/state 2.21e-7/snap≤4.93e-7）。
+- TP4 真 int8：801-token prompt 暖耗时 26.7 s→18.1 s（1.48×）；
+  2 路并发首次 33.3→29.0 s、暖 14.4→11.8 s；T=1 decode 仍约 0.25 s/token。
+
 ## 备注
 
 - 模型文本配置通过 `scripts/prepare_qwen4_text_config.py` 生成（禁用 mRoPE）。

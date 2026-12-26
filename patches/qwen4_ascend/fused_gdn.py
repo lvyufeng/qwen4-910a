@@ -26,6 +26,7 @@ FUSED_KERNEL_DIR = os.environ.get(
     "QWEN4_FUSED_KERNELS", str(FUSED_DIR / "kernels")
 )
 GDN_REC_KERNEL = "qwen4_gdn_recurrent"
+GDN_CHUNK_KERNEL = "qwen4_gdn_recurrent_chunk"
 GDN_FRONT_KERNEL = "qwen4_gdn_front"
 HC_COMBINE_KERNEL = "qwen4_hc_combine_norm"
 HC_GATE_KERNEL = "qwen4_hc_gate_mean"
@@ -157,6 +158,17 @@ class FusedGdn:
             raise FusedGdnUnavailable(f"qwen4_fused_register failed for {obj}")
         self._hdl = hdl
         self._name = name
+        self._chunk_hdl = None
+        self._chunk_name = GDN_CHUNK_KERNEL.encode()
+        chunk_obj = os.path.join(
+            FUSED_KERNEL_DIR, GDN_CHUNK_KERNEL + ".o"
+        )
+        if os.path.exists(chunk_obj):
+            chdl = self._lib.qwen4_fused_register(
+                chunk_obj.encode(), self._chunk_name
+            )
+            if chdl:
+                self._chunk_hdl = chdl
         front_obj = os.path.join(FUSED_KERNEL_DIR, GDN_FRONT_KERNEL + ".o")
         self._front_hdl = None
         self._front_name = GDN_FRONT_KERNEL.encode()
@@ -251,6 +263,10 @@ class FusedGdn:
         return self._front_hdl is not None
 
     @property
+    def has_gdn_chunk(self) -> bool:
+        return self._chunk_hdl is not None
+
+    @property
     def has_hc(self) -> bool:
         return (
             self._hc_combine_hdl is not None and self._hc_gate_hdl is not None
@@ -317,6 +333,43 @@ class FusedGdn:
             raise RuntimeError(
                 f"qwen4_gdn_recurrent_launch(slot={slot}, blocks={blocks}) "
                 f"failed: {rc}"
+            )
+
+    def launch_gdn_recurrent_chunk(
+        self,
+        slot: int,
+        blocks: int,
+        q_ptr: int,
+        k_ptr: int,
+        v_ptr: int,
+        decay_ptr: int,
+        beta_ptr: int,
+        state_ptr: int,
+        snap_ptr: int,
+        o_ptr: int,
+        params_ptr: int,
+        stream_ptr: int,
+    ) -> None:
+        rc = self._lib.qwen4_gdn_recurrent_launch(
+            ctypes.c_void_p(self._chunk_hdl),
+            self._chunk_name,
+            int(blocks),
+            int(slot),
+            ctypes.c_void_p(q_ptr),
+            ctypes.c_void_p(k_ptr),
+            ctypes.c_void_p(v_ptr),
+            ctypes.c_void_p(decay_ptr),
+            ctypes.c_void_p(beta_ptr),
+            ctypes.c_void_p(state_ptr),
+            ctypes.c_void_p(snap_ptr),
+            ctypes.c_void_p(o_ptr),
+            ctypes.c_void_p(params_ptr),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"qwen4_gdn_recurrent_chunk_launch(slot={slot}, "
+                f"blocks={blocks}) failed: {rc}"
             )
 
     def launch_gdn_front(
@@ -680,9 +733,133 @@ def choose_launch_blocks(hv: int, v: int, max_blocks: int = 32) -> tuple[int, in
     return hv * nsplit, rows
 
 
+def get_fused_gdn_chunk():
+    """Return the FusedGdn singleton when the chunk kernel is available."""
+    if os.environ.get("QWEN4_FUSED_GDN", "1") in ("", "0", "false", "False"):
+        return None
+    fg = FusedGdn.get()
+    if fg is None or not getattr(fg, "has_gdn_chunk", False):
+        return None
+    return fg
+
+
+def run_gdn_recurrent_chunk_eager(
+    gdn,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    decay: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    valid_T: int,
+    snap_tail: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run the chunk GDN recurrence kernel on the current NPU stream.
+
+    ``q``/``k`` are already L2-normalized and scaled ``[T, HV, K]`` float32,
+    ``v`` is ``[T, HV, V]`` float16, ``decay``/``beta`` are ``[T, HV]``
+    float32, and ``state`` is the in-place ``[HV, V, K]`` float32 SSM state.
+    Padding rows ``[valid_T, T)`` must use decay=1, beta=0.  Returns
+    ``(o, snaps)`` where ``snaps`` holds the last ``min(snap_tail, valid_T)``
+    pre-update SSM states.
+    """
+    fg = get_fused_gdn_chunk()
+    if fg is None:
+        raise RuntimeError("fused GDN chunk kernel is not available")
+    T = int(q.shape[0])
+    HV = int(q.shape[1])
+    K = int(q.shape[2])
+    V = int(v.shape[2])
+    valid_T = max(0, min(int(valid_T), T))
+    if T <= 0 or T * HV > 2048:
+        raise RuntimeError(
+            f"unsupported fused GDN chunk geometry T={T} HV={HV}"
+        )
+    if K != 128 or V % 16 != 0 or HV <= 0:
+        raise RuntimeError(
+            f"unsupported fused GDN chunk geometry K={K} V={V} HV={HV}"
+        )
+    blocks, rows = choose_launch_blocks(HV, V, 32)
+    if rows < 8 or blocks % HV != 0:
+        raise RuntimeError(
+            f"unsupported fused GDN block split HV={HV} V={V} "
+            f"blocks={blocks} rows={rows}"
+        )
+    snap_tail = max(0, min(int(snap_tail), valid_T))
+    dev = q.device
+    cache = getattr(gdn, "_fused_chunk_cache", None)
+    if cache is None:
+        cache = {}
+        gdn._fused_chunk_cache = cache
+    cached_geo = cache.get("geo")
+    if cached_geo != (HV, V, K, blocks, rows):
+        cache["geo"] = (HV, V, K, blocks, rows)
+        cache["params"] = {}
+        cache["snap"] = {}
+        cache["o"] = {}
+        cache["slot"] = fg.alloc_slots(1)[0]
+    params_key = (T, valid_T, snap_tail)
+    params = cache["params"].get(params_key)
+    if params is None:
+        if len(cache["params"]) >= 64:
+            cache["params"].clear()
+        params = torch.tensor(
+            [T, HV, V, K, snap_tail, valid_T],
+            dtype=torch.int32,
+            device=dev,
+        )
+        cache["params"][params_key] = params
+    snap = cache["snap"].get(snap_tail)
+    if snap is None:
+        if len(cache["snap"]) >= 16:
+            cache["snap"].clear()
+        snap = torch.empty(
+            max(1, snap_tail),
+            HV,
+            V,
+            K,
+            dtype=torch.float32,
+            device=dev,
+        )
+        cache["snap"][snap_tail] = snap
+    o = cache["o"].get(T)
+    if o is None:
+        if len(cache["o"]) >= 8:
+            cache["o"].clear()
+        o = torch.empty(T, HV, V, dtype=torch.float32, device=dev)
+        cache["o"][T] = o
+    q_c = q.contiguous()
+    k_c = k.contiguous()
+    v_c = v.contiguous()
+    decay_c = decay.contiguous()
+    beta_c = beta.contiguous()
+    if not state.is_contiguous():
+        raise RuntimeError("GDN chunk state must be contiguous")
+    flush_task_queue(dev)
+    stream = int(torch.npu.current_stream(dev).npu_stream)
+    fg.launch_gdn_recurrent_chunk(
+        int(cache["slot"]),
+        int(blocks),
+        int(q_c.data_ptr()),
+        int(k_c.data_ptr()),
+        int(v_c.data_ptr()),
+        int(decay_c.data_ptr()),
+        int(beta_c.data_ptr()),
+        int(state.data_ptr()),
+        int(snap.data_ptr()),
+        int(o.data_ptr()),
+        int(params.data_ptr()),
+        stream,
+    )
+    gdn._last_fused_chunk = (T, valid_T, snap_tail)
+    return o, snap
+
+
 __all__ = [
     "FusedGdn",
     "FusedGdnUnavailable",
     "flush_task_queue",
     "choose_launch_blocks",
+    "get_fused_gdn_chunk",
+    "run_gdn_recurrent_chunk_eager",
 ]

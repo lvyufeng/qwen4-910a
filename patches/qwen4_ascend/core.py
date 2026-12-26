@@ -730,6 +730,33 @@ class Qwen4GDN(nn.Module):
             self._norm_w32_cache = cache
         return cache[1]
 
+    def _fused_chunk_provider(self, x: torch.Tensor):
+        """Return the AscendC chunk-GDN launcher when usable for this tensor."""
+        if x.dtype != torch.float16 or x.device.type != "npu":
+            return None
+        if self.head_k_dim != 128 or self.head_v_dim % 16 != 0:
+            return None
+        if os.environ.get("QWEN4_FUSED_GDN_EAGER", "1") in (
+            "",
+            "0",
+            "false",
+            "False",
+        ):
+            return None
+        try:
+            from .fused_gdn import choose_launch_blocks, get_fused_gdn_chunk
+        except Exception:
+            return None
+        fg = get_fused_gdn_chunk()
+        if fg is None:
+            return None
+        blocks, rows = choose_launch_blocks(
+            self.local_v_heads, self.head_v_dim, 32
+        )
+        if rows < 8 or blocks % self.local_v_heads != 0:
+            return None
+        return fg
+
     def reset_state(self, slot: int | None = None) -> None:
         if slot is None:
             self._states.clear()
@@ -855,35 +882,68 @@ class Qwen4GDN(nn.Module):
 
             if pa:
                 t_rec = time.perf_counter()
-            o = torch.empty(
-                q_len,
-                self.local_v_heads,
-                self.head_v_dim,
-                dtype=torch.float32,
-                device=x.device,
-            )
             snapshots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
             conv_keep = self.conv_kernel - 1
             snap_tail = _snapshot_tail()
-            snap_start = max(0, q_len - snap_tail)
-            for t in range(q_len):
-                if t >= snap_start:
+            tail = min(snap_tail, q_len)
+            fg = self._fused_chunk_provider(x)
+            used_fused = False
+            if (
+                fg is not None
+                and q_len * self.local_v_heads <= 2048
+                and tail <= 2048
+            ):
+                from .fused_gdn import run_gdn_recurrent_chunk_eager
+
+                decay = torch.exp(g)
+                o, fused_snap = run_gdn_recurrent_chunk_eager(
+                    self,
+                    q,
+                    k,
+                    v,
+                    decay,
+                    beta,
+                    ssm,
+                    valid_T=q_len,
+                    snap_tail=tail,
+                )
+                for i in range(tail):
+                    t = q_len - tail + i
                     if conv_keep > 0:
                         conv_snap = xin[t : t + conv_keep].clone()
                     else:
                         conv_snap = torch.empty(
                             0, self.qkv_local, dtype=x.dtype, device=x.device
                         )
-                    snapshots[comp + t] = (conv_snap, ssm.clone())
-                decay = torch.exp(g[t]).view(self.local_v_heads, 1, 1)
-                ssm.mul_(decay)
-                kt = k[t]  # [HV, K]
-                vt = v[t].float()  # [HV, V]
-                proj = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
-                vhat = (vt - proj) * beta[t].unsqueeze(-1)
-                ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
-                qt = q[t]  # [HV, K]
-                o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
+                    snapshots[comp + t] = (conv_snap, fused_snap[i].clone())
+                used_fused = True
+            if not used_fused:
+                o = torch.empty(
+                    q_len,
+                    self.local_v_heads,
+                    self.head_v_dim,
+                    dtype=torch.float32,
+                    device=x.device,
+                )
+                snap_start = max(0, q_len - snap_tail)
+                for t in range(q_len):
+                    if t >= snap_start:
+                        if conv_keep > 0:
+                            conv_snap = xin[t : t + conv_keep].clone()
+                        else:
+                            conv_snap = torch.empty(
+                                0, self.qkv_local, dtype=x.dtype, device=x.device
+                            )
+                        snapshots[comp + t] = (conv_snap, ssm.clone())
+                    decay = torch.exp(g[t]).view(self.local_v_heads, 1, 1)
+                    ssm.mul_(decay)
+                    kt = k[t]  # [HV, K]
+                    vt = v[t].float()  # [HV, V]
+                    proj = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
+                    vhat = (vt - proj) * beta[t].unsqueeze(-1)
+                    ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
+                    qt = q[t]  # [HV, K]
+                    o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
             self._snapshots[slot] = snapshots
             self._state_pos[slot] = comp + q_len
             if pa:
@@ -1014,34 +1074,67 @@ class Qwen4GDN(nn.Module):
 
         if pa:
             t_rec = time.perf_counter()
-        o = torch.empty(
-            P,
-            self.local_v_heads,
-            self.head_v_dim,
-            dtype=torch.float32,
-            device=x.device,
-        )
-        snapshots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         snap_tail = _snapshot_tail()
-        snap_start = max(0, q_len - snap_tail)
-        for t in range(P):
-            if t < q_len and t >= snap_start:
+        tail = min(snap_tail, q_len)
+        snapshots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        fg = self._fused_chunk_provider(x)
+        used_fused = False
+        if (
+            fg is not None
+            and P * self.local_v_heads <= 2048
+            and tail <= 2048
+        ):
+            from .fused_gdn import run_gdn_recurrent_chunk_eager
+
+            decay = torch.exp(g)
+            o, fused_snap = run_gdn_recurrent_chunk_eager(
+                self,
+                q,
+                k,
+                v,
+                decay,
+                beta,
+                ssm,
+                valid_T=q_len,
+                snap_tail=tail,
+            )
+            for i in range(tail):
+                t = q_len - tail + i
                 if keep > 0:
                     conv_snap = xin[t : t + keep].clone()
                 else:
                     conv_snap = torch.empty(
                         0, self.qkv_local, dtype=x.dtype, device=x.device
                     )
-                snapshots[comp + t] = (conv_snap, ssm.clone())
-            decay = torch.exp(g[t]).view(self.local_v_heads, 1, 1)
-            ssm.mul_(decay)
-            kt = k[t]
-            vt = v[t].float()
-            proj_t = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
-            vhat = (vt - proj_t) * beta[t].unsqueeze(-1)
-            ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
-            qt = q[t]
-            o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
+                snapshots[comp + t] = (conv_snap, fused_snap[i].clone())
+            used_fused = True
+        if not used_fused:
+            o = torch.empty(
+                P,
+                self.local_v_heads,
+                self.head_v_dim,
+                dtype=torch.float32,
+                device=x.device,
+            )
+            snap_start = max(0, q_len - snap_tail)
+            for t in range(P):
+                if t < q_len and t >= snap_start:
+                    if keep > 0:
+                        conv_snap = xin[t : t + keep].clone()
+                    else:
+                        conv_snap = torch.empty(
+                            0, self.qkv_local, dtype=x.dtype, device=x.device
+                        )
+                    snapshots[comp + t] = (conv_snap, ssm.clone())
+                decay = torch.exp(g[t]).view(self.local_v_heads, 1, 1)
+                ssm.mul_(decay)
+                kt = k[t]
+                vt = v[t].float()
+                proj_t = torch.bmm(ssm, kt.unsqueeze(-1)).squeeze(-1)
+                vhat = (vt - proj_t) * beta[t].unsqueeze(-1)
+                ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
+                qt = q[t]
+                o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
         self._snapshots[req] = snapshots
         self._state_pos[req] = comp + q_len
         if pa:

@@ -242,6 +242,9 @@ qwen4-910a/
   降至约 33 s（`MAX_BATCHED_TOKENS=16`），`MAX_BATCHED_TOKENS=64` 下 801-token
   prompt 首次 58.4 s、暖 21.3 s；稳态并发 12–15 s，仍受 eager 逐层 Python
   循环限制，没有真正提升多路吞吐；
+  2026-12-26 后续把 AscendC 分块 GDN 递推内核接入 eager 路径（P=16/64
+  固定 chunk + 尾快照），801-token prompt 暖耗时降至 **18.1 s**（1.48×），
+  2 路并发首次 29.0 s、暖 11.8 s；单请求 T=1 decode 仍约 0.25 s/token；
   距离 1M 多路并发仍缺 TBE/TIK 可变长 FA + paged KV、CCE 大 chunk GDN、
   多请求固定路径/batched decode 与 KV 分片/offload（详见
   `docs/implementation.md` 3.13）。
