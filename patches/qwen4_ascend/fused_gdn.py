@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import struct
 import time
 from pathlib import Path
 
@@ -1051,29 +1052,7 @@ def run_gdn_front_recur_chunk_eager(
     if bufs is None:
         if len(cache["bufs"]) >= 8:
             cache["bufs"].clear()
-        dt32 = (
-            gdn._dt_bias32()
-            .detach()
-            .to("cpu")
-            .view(1, n_v)
-            .repeat(T_buf, 1)
-            .reshape(-1)
-        )
-        an32 = (
-            gdn._a_neg()
-            .detach()
-            .to("cpu")
-            .view(1, n_v)
-            .repeat(T_buf, 1)
-            .reshape(-1)
-        )
-        dt = torch.zeros(max_lanes, dtype=torch.float32)
-        an = torch.zeros(max_lanes, dtype=torch.float32)
-        dt[: dt32.numel()] = dt32
-        an[: an32.numel()] = an32
         bufs = {
-            "dt": dt.to(dev),
-            "an": an.to(dev),
             "q": torch.empty(
                 T_buf, n_v, K, dtype=torch.float32, device=dev
             ),
@@ -1098,6 +1077,30 @@ def run_gdn_front_recur_chunk_eager(
             "snap_ssm": {},
         }
         cache["bufs"][T_buf] = bufs
+    dt_ver = (gdn.dt_bias._version, gdn.A_log._version)
+    if cache.get("dt_ver") != dt_ver or "dt_t" not in cache:
+        # Build fixed-length (2048 lanes) device-side repeats once per layer:
+        # shape does not depend on T_buf, so the copy/repeat op compiles once
+        # globally instead of per bucket, and avoids a D2H round trip.
+        dt_len = ((2048 + n_v - 1) // n_v) * n_v
+        reps = dt_len // n_v
+        cache["dt_t"] = (
+            gdn._dt_bias32()
+            .detach()
+            .view(1, n_v)
+            .repeat(reps, 1)
+            .reshape(-1)
+            .contiguous()
+        )
+        cache["an_t"] = (
+            gdn._a_neg()
+            .detach()
+            .view(1, n_v)
+            .repeat(reps, 1)
+            .reshape(-1)
+            .contiguous()
+        )
+        cache["dt_ver"] = dt_ver
     a_c = a[:T_buf].contiguous()
     b_c = b[:T_buf].contiguous()
     if a_c.numel() < max_lanes:
@@ -1180,8 +1183,8 @@ def run_gdn_front_recur_chunk_eager(
         int(a_c.data_ptr()),
         int(b_c.data_ptr()),
         int(cache["conv_w_t"].data_ptr()),
-        int(bufs["dt"].data_ptr()),
-        int(bufs["an"].data_ptr()),
+        int(cache["dt_t"].data_ptr()),
+        int(cache["an_t"].data_ptr()),
         int(conv_state.data_ptr()),
         int(snap_conv.data_ptr()),
         int(bufs["q"].data_ptr()),
@@ -1226,6 +1229,226 @@ def run_gdn_front_recur_chunk_eager(
     return bufs["o"], snap_conv, snap_ssm, tail
 
 
+def get_fused_hc_eager():
+    """Return the FusedGdn singleton when eager HC fusion is enabled."""
+    if os.environ.get("QWEN4_FUSED_HC_EAGER", "0") in (
+        "",
+        "0",
+        "false",
+        "False",
+    ):
+        return None
+    if os.environ.get("QWEN4_FUSED_HC", "1") in ("", "0", "false", "False"):
+        return None
+    fg = FusedGdn.get()
+    if fg is None or not getattr(fg, "has_hc", False):
+        return None
+    return fg
+
+
+def _hc_cache(fg) -> dict:
+    cache = getattr(fg, "_hc_eager_cache", None)
+    if cache is None:
+        cache = {"params": {}, "inj": {}, "xn": {}}
+        setattr(fg, "_hc_eager_cache", cache)
+    return cache
+
+
+def _hc_slots(fg) -> tuple[int, int]:
+    slots = getattr(fg, "_hc_eager_slots", None)
+    if slots is None:
+        alloc = fg.alloc_slots(2)
+        slots = (int(alloc[0]), int(alloc[1]))
+        setattr(fg, "_hc_eager_slots", slots)
+    return slots
+
+
+def _hc_params(
+    fg,
+    T: int,
+    Hc: int,
+    H: int,
+    mode: int,
+    inj_count: int,
+    eps: float,
+    dev: torch.device,
+) -> torch.Tensor:
+    cache = _hc_cache(fg)["params"]
+    eps_bits = struct.unpack("<i", struct.pack("<f", float(eps)))[0]
+    key = (int(T), int(Hc), int(H), int(mode), int(inj_count), eps_bits, str(dev))
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    if len(cache) >= 128:
+        cache.clear()
+    hit = torch.tensor(
+        [T, Hc, H, mode, inj_count, eps_bits],
+        dtype=torch.int32,
+        device=dev,
+    )
+    cache[key] = hit
+    return hit
+
+
+def _hc_gate_params(
+    fg, T: int, Hc: int, H: int, CH: int, dev: torch.device
+) -> torch.Tensor:
+    cache = _hc_cache(fg)["params"]
+    key = ("g", int(T), int(Hc), int(H), int(CH), str(dev))
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    if len(cache) >= 128:
+        cache.clear()
+    hit = torch.tensor(
+        [T, Hc, H, CH], dtype=torch.int32, device=dev
+    )
+    cache[key] = hit
+    return hit
+
+
+def _hc_scale(hc) -> torch.Tensor:
+    ver = hc.hc_norm.weight._version
+    scale = getattr(hc, "_fused_scale_cache", None)
+    if scale is None or getattr(hc, "_fused_scale_ver", None) != ver:
+        scale = hc.hc_norm._scale_t(torch.float16).contiguous()
+        hc._fused_scale_cache = scale
+        hc._fused_scale_ver = ver
+    return scale
+
+
+def run_hc_combine_norm_eager(
+    hc,
+    hidden: torch.Tensor,
+    prev_block: torch.Tensor | None,
+    prev_inj: torch.Tensor | None,
+    mode: int,
+):
+    """Fused HC combine+grouped-RMSNorm kernel; returns (combined, xn) or None."""
+    fg = get_fused_hc_eager()
+    if fg is None:
+        return None
+    if hidden.dtype != torch.float16 or hidden.device.type != "npu":
+        return None
+    if hidden.dim() != 2:
+        return None
+    T = int(hidden.shape[0])
+    Hc = int(hc.hc_count)
+    H = int(hc.hidden_size)
+    if T <= 0 or Hc <= 0 or Hc > 8 or H < 64:
+        return None
+    if (H & (H - 1)) != 0 or (H % 256) != 0:
+        return None
+    if int(hidden.shape[1]) != Hc * H:
+        return None
+    if not hidden.is_contiguous():
+        hidden = hidden.contiguous()
+    dev = hidden.device
+    cache = _hc_cache(fg)
+    if mode == 1:
+        if prev_block is None or prev_inj is None:
+            return None
+        if prev_block.dtype != torch.float16 or prev_inj.dtype != torch.float16:
+            return None
+        if int(prev_block.numel()) != T * H:
+            return None
+        if int(prev_inj.numel()) != T * Hc:
+            return None
+        if not prev_block.is_contiguous():
+            prev_block = prev_block.contiguous()
+        inj_count = max(16, ((T * Hc + 15) // 16) * 16)
+        key = ("i", T, Hc, str(dev))
+        inj_buf = cache["inj"].get(key)
+        if inj_buf is None:
+            if len(cache["inj"]) >= 32:
+                cache["inj"].clear()
+            inj_buf = torch.empty(
+                inj_count, dtype=torch.float16, device=dev
+            )
+            cache["inj"][key] = inj_buf
+        inj_buf[: T * Hc].copy_(prev_inj.reshape(-1))
+        prev_block_ptr = int(prev_block.data_ptr())
+        prev_inj_ptr = int(inj_buf.data_ptr())
+        combined = torch.empty_like(hidden)
+        combined_ptr = int(combined.data_ptr())
+    elif mode == 0:
+        inj_count = 16
+        prev_block_ptr = int(hidden.data_ptr())
+        prev_inj_ptr = int(hidden.data_ptr())
+        combined = hidden
+        combined_ptr = int(hidden.data_ptr())
+    else:
+        return None
+    xn_key = ("x", T, Hc, H, str(dev))
+    xn = cache["xn"].get(xn_key)
+    if xn is None:
+        if len(cache["xn"]) >= 16:
+            cache["xn"].clear()
+        xn = torch.empty_like(hidden)
+        cache["xn"][xn_key] = xn
+    scale = _hc_scale(hc)
+    params = _hc_params(fg, T, Hc, H, mode, inj_count, hc.eps, dev)
+    combine_slot, _ = _hc_slots(fg)
+    flush_task_queue(dev)
+    stream = int(torch.npu.current_stream(dev).npu_stream)
+    fg.launch_hc_combine_norm(
+        int(combine_slot),
+        int(T * Hc),
+        int(hidden.data_ptr()),
+        prev_block_ptr,
+        prev_inj_ptr,
+        int(scale.data_ptr()),
+        combined_ptr,
+        int(xn.data_ptr()),
+        int(params.data_ptr()),
+        stream,
+    )
+    return combined, xn
+
+
+def run_hc_gate_mean_eager(
+    hc, gate: torch.Tensor, xn: torch.Tensor
+) -> torch.Tensor | None:
+    """Fused HC sigmoid(gate)*xn mean kernel; returns [T, H] fp16 or None."""
+    fg = get_fused_hc_eager()
+    if fg is None:
+        return None
+    if gate.dtype != torch.float16 or xn.dtype != torch.float16:
+        return None
+    if gate.device.type != "npu":
+        return None
+    if not gate.is_contiguous():
+        gate = gate.contiguous()
+    if not xn.is_contiguous():
+        return None
+    Hc = int(hc.hc_count)
+    H = int(hc.hidden_size)
+    if H % 256 != 0 or H <= 0 or Hc <= 0:
+        return None
+    if gate.dim() != 2 or xn.dim() != 2:
+        return None
+    T = int(gate.shape[0])
+    if T <= 0 or int(gate.shape[1]) != Hc * H or int(xn.shape[0]) != T:
+        return None
+    if int(xn.shape[1]) != Hc * H:
+        return None
+    out = torch.empty(T, H, dtype=torch.float16, device=gate.device)
+    params = _hc_gate_params(fg, T, Hc, H, 256, gate.device)
+    _, gate_slot = _hc_slots(fg)
+    flush_task_queue(gate.device)
+    stream = int(torch.npu.current_stream(gate.device).npu_stream)
+    fg.launch_hc_gate_mean(
+        int(gate_slot),
+        int(T * (H // 256)),
+        int(gate.data_ptr()),
+        int(xn.data_ptr()),
+        int(out.data_ptr()),
+        int(params.data_ptr()),
+        stream,
+    )
+    return out
+
+
 __all__ = [
     "FusedGdn",
     "FusedGdnUnavailable",
@@ -1235,4 +1458,7 @@ __all__ = [
     "get_fused_gdn_front_chunk",
     "run_gdn_recurrent_chunk_eager",
     "run_gdn_front_recur_chunk_eager",
+    "get_fused_hc_eager",
+    "run_hc_combine_norm_eager",
+    "run_hc_gate_mean_eager",
 ]

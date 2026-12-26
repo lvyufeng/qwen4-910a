@@ -255,6 +255,9 @@ qwen4-910a/
   再把 QSA blockwise query tile 按 bucket 自适应（`lq<=64` 整块），801-token
   暖耗时降至 **5.68 s**，T=64 chunk 暖 0.21–0.27 s，并定位到冷启动主要在
   首批 bucket 的 TBE/拷贝编译（GDN `prep`），非 launch/flush；
+  随后把 GDN `dt/an` 改为固定长度设备侧 repeat（T_buf=32 首层冷 prep
+  约省 4.4 s），并验证 eager HC 融合因每层 4 次同步开销为负收益、
+  默认关闭（同步代价记录在 3.19）；
   距离 1M 多路并发仍缺 TBE/TIK 可变长 FA + paged KV、CCE 大 chunk GDN、
   多请求固定路径/batched decode 与 KV 分片/offload（详见
   `docs/implementation.md` 3.13）。

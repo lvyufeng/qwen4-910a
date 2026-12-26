@@ -244,6 +244,23 @@ python scripts/install_qwen4_vllm.py
   dt/an 重复 pad 与 a/b contiguous TBE 编译），而不是 launch/flush；
   QSA 调整后新 partial valid_T=47 首现仅 0.41 s（prep 0.17 s）。
 
+## Eager HC 融合评估与 GDN 冷 prep 优化（2026-12-26）
+
+- `fused_gdn.py`：新增 `run_hc_combine_norm_eager` /
+  `run_hc_gate_mean_eager`，接入 `GatedResidual`，由
+  `QWEN4_FUSED_HC_EAGER` 控制（默认 0）。`scripts/test_fused_hc_eager.py`
+  对拍 T=1/2/16/64 全部 maxdiff ≤9.5e-7；但真实 max_bt64 服务开启后
+  T=64 chunk 0.21–0.27→0.28–0.31 s、T=1 decode 0.25–0.26→0.30–0.31 s、
+  801 暖 5.68→6.25 s（每层 4 次 flush 同步开销），故默认关闭。
+- `TASK_QUEUE_ENABLE=0` 实测 T=64 chunk 0.51–0.59 s、T=1 decode
+  0.56–0.59 s，否决。
+- `run_gdn_front_recur_chunk_eager`：`dt/an` 改为固定 2048-lane 设备
+  repeat（按层缓存、版本检查），消除每 `T_buf` 的 D2H/H2D 编译；
+  `T_buf=32` 首两层 prep 4.0+4.3 s→3.86+0.0003 s。固定 16-row tile
+  拷贝 `a/b` 的实验导致首层 prep 28–30 s，已回滚。
+- 回归：`test_fused_gdn_front.py`、`test_fused_gdn_layer.py`、
+  `test_prefill_fixed.py`、`test_core.py` PASS。
+
 ## 备注
 
 - 模型文本配置通过 `scripts/prepare_qwen4_text_config.py` 生成（禁用 mRoPE）。

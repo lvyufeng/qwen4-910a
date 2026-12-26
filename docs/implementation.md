@@ -1240,6 +1240,48 @@ SiLU、q/k L2 norm、head repeat、softmax/sigmoid 门控等一批小算子；�
   D2H/H2D 形状），并在启动 warmup 中显式跑一遍 P=16/32/64 的空请求以
   吸收首次 TBE 编译。
 
+### 3.19 Eager HC 融合评估与 GDN 冷 prep 优化（2026-12-26）
+
+**Eager HyperConnection 融合（默认关闭，负收益记录）**：
+
+- 复用 graph 路径已有的 `qwen4_hc_combine_norm` / `qwen4_hc_gate_mean`
+  内核（支持运行时 T），在 `fused_gdn.py` 新增
+  `run_hc_combine_norm_eager` / `run_hc_gate_mean_eager`，并接入
+  `GatedResidual.mix/combine/combine_and_mix`；由
+  `QWEN4_FUSED_HC_EAGER` 控制，**默认关闭**。
+- 正确性：新增 `scripts/test_fused_hc_eager.py`（H=256、Hc=4、
+  rank=8，T=1/2/16/64）对比纯 torch 路径，combine / combine_and_mix /
+  block_input / injection 全部 **maxdiff ≤9.5e-7**，PASS；真实服务输出正常。
+- 性能：在 TP4 max_bt64 上开启 `QWEN4_FUSED_HC_EAGER=1` 后，
+  T=64 暖 chunk 从 0.21–0.27 s 变为 **0.28–0.31 s**，T=1 decode 从
+  0.25–0.26 s 变为 **0.30–0.31 s**，801-token 暖耗时 5.68 s→**6.25 s**。
+  原因：每次 HC 调用需要 `combine_norm` 前和 `gate_mean` 前各一次
+  `flush_task_queue` 同步，每层 4 次额外同步（约 160 次/forward），同步
+  开销超过被融合掉的 torch 小 op；因此默认关闭，保留环境变量开关与
+  对拍测试。
+- 额外验证：`TASK_QUEUE_ENABLE=0`（关闭 torch_npu 异步任务队列以去掉
+  flush）会让普通 torch op 启动同步化，T=64 chunk 变为 0.51–0.59 s、
+  T=1 decode 0.56–0.59 s、801 暖约 11.6 s，同样否决。
+
+**GDN `dt/an` 固定长度设备侧构造（保留）**：
+
+- 将 `run_gdn_front_recur_chunk_eager` 中每层首次为每个 `T_buf` 做
+  `dt_bias/a_neg -> CPU repeat -> 设备` 的路径，改为固定 2048 lane 的
+  设备侧 `repeat` 张量（按层缓存并检查 `_version`，与 `T_buf` 无关）。
+- 实测（`QWEN4_FUSED_GDN_DEBUG=1`，TP4 启动 profile）：
+  - `T_buf=32` 首两次 GDN 层 `prep`：`4.0+4.3 s` → **`3.86+0.0003 s`**
+    （第二次层不再有数秒级编译/拷贝停顿，约省 4.4 s）；
+  - `T_buf=1`：`7.7+4.5 s` → `10.4+0.0007 s`（首层多一个 2048 repeat
+    编译 +2.7 s，但第二层 4.5 s 消失，净省约 1.8 s）。
+- 另尝试把 `a/b` 的 strided 拷贝改成固定 16-row tile 循环以消除每
+  `T_buf` 的 contiguous 形状；实测 `T_buf=32` 首层 prep 反而暴涨到
+  **28–30 s**、启动 split 54 s（strided copy 触发更重的 TBE 编译），已
+  回滚；后续若继续优化需改内核直接接收 strided `a/b` 或统一 bucket
+  warmup。
+- 回归：`scripts/test_fused_gdn_front.py`、`scripts/test_fused_gdn_layer.py`
+  （P=64、qlens 64/33）PASS；`tests/test_prefill_fixed.py`、
+  `tests/test_core.py --device cpu --dtype float32` PASS。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度首次编译：已解决（2026-12-25，见 3.12）**：GDN/QSA/PLE

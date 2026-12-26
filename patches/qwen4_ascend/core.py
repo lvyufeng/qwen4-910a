@@ -549,6 +549,14 @@ class GatedResidual(nn.Module):
             injection = None
         lora = F.silu(lora / self.hc_count)
         gate = self.input_mix_weight_up(lora)
+        try:
+            from .fused_gdn import run_hc_gate_mean_eager
+
+            fused_out = run_hc_gate_mean_eager(self, gate, xn)
+        except Exception:
+            fused_out = None
+        if fused_out is not None:
+            return fused_out, injection
         t = xn.shape[0]
         g = torch.sigmoid(gate).view(t, self.hc_count, self.hidden_size)
         xx = xn.view(t, self.hc_count, self.hidden_size)
@@ -558,6 +566,18 @@ class GatedResidual(nn.Module):
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        try:
+            from .fused_gdn import run_hc_combine_norm_eager
+
+            fused = run_hc_combine_norm_eager(
+                self, hidden_states, None, None, mode=0
+            )
+        except Exception:
+            fused = None
+        if fused is not None:
+            _, xn = fused
+            block_input, injection = self._mix_from_normed(xn)
+            return hidden_states, block_input, injection
         xn = self.hc_norm(hidden_states)
         block_input, injection = self._mix_from_normed(xn)
         return hidden_states, block_input, injection
@@ -568,6 +588,20 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         injection_logits: torch.Tensor,
     ) -> torch.Tensor:
+        try:
+            from .fused_gdn import run_hc_combine_norm_eager
+
+            fused = run_hc_combine_norm_eager(
+                self,
+                hidden_states,
+                block_output,
+                injection_logits,
+                mode=1,
+            )
+        except Exception:
+            fused = None
+        if fused is not None:
+            return fused[0]
         t = hidden_states.shape[0]
         inj = torch.sigmoid(injection_logits / self.hc_count) * 2.0  # [T, HC]
         out = hidden_states.view(t, self.hc_count, self.hidden_size)
@@ -580,6 +614,22 @@ class GatedResidual(nn.Module):
         prev_block_output: torch.Tensor,
         prev_injection: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        try:
+            from .fused_gdn import run_hc_combine_norm_eager
+
+            fused = run_hc_combine_norm_eager(
+                self,
+                hidden_states,
+                prev_block_output,
+                prev_injection,
+                mode=1,
+            )
+        except Exception:
+            fused = None
+        if fused is not None:
+            combined, xn = fused
+            block_input, injection = self._mix_from_normed(xn)
+            return combined, block_input, injection
         t = hidden_states.shape[0]
         inj = torch.sigmoid(prev_injection / self.hc_count) * 2.0
         out = hidden_states.view(t, self.hc_count, self.hidden_size)
