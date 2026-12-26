@@ -320,8 +320,15 @@ class Qwen4AscendMTP(nn.Module):
             max_len = int(vllm_config.scheduler_config.max_model_len)
         except Exception:
             max_len = int(getattr(model_config, "max_model_len", 0) or 0)
+        try:
+            graph_max_len = int(
+                os.environ.get("QWEN4_910A_GRAPH_MAX_LEN", "1024")
+            )
+        except ValueError:
+            graph_max_len = 1024
+        long_context = max_len > graph_max_len
         decode_kv_pad = 0
-        if max_len > 0:
+        if max_len > 0 and not long_context:
             decode_kv_pad = 16
             limit = min(max_len, 32768)
             while decode_kv_pad < limit:
@@ -344,7 +351,7 @@ class Qwen4AscendMTP(nn.Module):
         self._decode_kv_pad = decode_kv_pad
         self._draft_graph_enabled = os.environ.get(
             "QWEN4_DRAFT_GRAPH", "1"
-        ) not in ("", "0", "false", "False")
+        ) not in ("", "0", "false", "False") and not long_context
         try:
             spec_cfg = getattr(vllm_config, "speculative_config", None)
             self._mtp_num_spec_tokens = int(

@@ -232,17 +232,29 @@ qwen4-910a/
   请求约 1.2–3.8 s（不再是 14–49 s），重复请求 0.5–1.6 s；仍在的是一次性成本：
   MTP target/draft 手工图捕获使服务首个请求约 59.6 s（TP4 真 int8 实测），
   1-token prompt 首次约 2.35 s（draft T=1 旧路径未预热）后恢复 0.49 s。
+- **长上下文与多请求基础已打通（2026-12-26）**：QSA 改为固定 tile 的
+  blockwise online-softmax（>512 不再按 2 的幂重编译），多请求状态按
+  `state_slots` 隔离，长度 > `QWEN4_910A_GRAPH_MAX_LEN`（默认 1024）时关闭
+  手工图改走 eager blockwise。TP4 真 int8 实测 801-token prompt 暖 26.7 s，
+  2 路并发（106/121 token prompt + 16 decode）首次 75/77 s、暖 10.1/12.3 s；
+  距离 1M 多路并发仍缺 TBE/TIK 可变长 FA + paged KV、CCE 大 chunk GDN、
+  多请求固定路径/batched decode 与 KV 分片/offload（详见
+  `docs/implementation.md` 3.13）。
 - **greedy 近 tie 非确定性**：fp16/NPU 归约顺序导致 top1/top2 接近时输出可能不同，
   但均连贯；非 greedy 采样已按 `(seed, pos)` 确定性实现，TP rank 间一致。
 - **logprobs 请求**仍会触发 Triton logprob kernel 编译失败（910A 无 Triton 后端），
   尚未补 torch fallback。
-- **QSA decode 固定 KV pad** 由 `max_model_len` 决定（512 配置下为 512）；
-  增大上下文长度需评估 QSA 状态显存与 decode attention 开销。
+- **QSA 长上下文仍是 pure-torch blockwise**：512 配置保留 `decode_kv_pad=512`
+  的 dense fast path + 手工图；长上下文配置用 eager blockwise，只改变 KV 块
+  循环次数、不重编译，但 1M 每步仍有大量 Python/算子 launch，显存上也只够
+  单路约 1M（TP4/TP8），必须先实现 TBE/TIK FA 与 paged KV/offload。
 - **手工图捕获而非 ACLGraph**：910A 驱动/固件下 `aclmdlRICaptureBegin` /
   `torch.npu.NPUGraph` 均失败；已改为 `aclmdlRIBuildBegin` 手工建图（见上）。
   首次请求建图+编译约 59.6 s（TP4 真 int8 实测；早期 TP8 FP16 约 86–99 s）；
   图按固定 batch/长度特化。
-- **`MAX_NUM_SEQS=1`** 为当前基线；多并发请求未做系统优化。
+- **`MAX_NUM_SEQS=1`** 为当前性能基线；多请求（2 路）正确性已通过状态槽
+  在 TP4 int8 服务上验证，但仍走 legacy 动态形状与 16 行 bucket padding，
+  尚无 batched prefill/decode 内核；多请求 + MTP 会被 wrapper 拒绝。
 - **MTP 下的 greedy 分叉**：MTP + 图路径下，同一 prompt 重复运行仍可能输出
   "France is not London" / "Germany is Berlin…" 等不同分支（概率约 30–50%，
   与目标模型近 tie 非确定性及 PLE ngram context/回滚有关，尚未完全定位）；

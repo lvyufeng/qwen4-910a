@@ -852,6 +852,79 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
 - 代价：稳态下短 prompt 也按 `P=16` 计算，暖请求约 0.5–0.7 s（旧实现同长度
   暖请求约 0.4–0.6 s）；用少量额外算力换取不再出现数十秒级首次编译停顿。
 
+### 3.13 长上下文与多请求基础改造（2026-12-26）
+
+目标是解除 512 上下文硬边界，并为 `1M 上下文 + 多路并发` 打基础。本轮完成的是
+**正确性与运行时基础**，不是 1M 性能方案：
+
+- **QSA blockwise attention**（`core.py::_blockwise_attention`）：
+  - 固定 tile：query block 默认 16（单 token decode 自动用 1），KV block 默认
+    256（`QWEN4_QSA_KV_BLOCK` 可调）。每块内 QK^T、masked softmax、PV 的
+    tensor shape 固定；上下文只改变 KV block 的 Python 循环次数，不再按
+    2 的幂触发新的 ACLNN/TBE shape 编译。
+  - 在线 softmax（`m/l/o` 累加）支持任意 `comp + q_len`；KV 状态按 KV block
+    整数倍增长并保留前缀，不再用 `decode_kv_pad` 窗口截断长上下文。
+  - 固定 prefill 路径一律走 blockwise；legacy 路径在 `QWEN4_QSA_BLOCKWISE=auto`
+    下，当 `decode_kv_pad == 0`（长上下文配置关闭图后）或 `total > 512` /
+    pad 过大时走 blockwise，原 512 图配置保留短上下文 dense 快速路径。
+  - 修掉 910A TBE `RepeatInterleave` 的长度限制（T=540 时会编译失败）：
+    GQA 头扩展改为 `expand + reshape` 的 `_repeat_heads_interleaved`。
+- **固定 bucket prefill 通用化**：`_fixed_prefill_shape` 从固定 P=16 改为把
+  wrapper 的整个 bucket 宽度 `t_total` 作为固定 P（`QWEN4_910A_PREFILL_PAD`
+  现在是最小 bucket）；GDN/QSA/PLE 固定路径与 MTP draft 可按任一 bucket 宽度
+  复用形状。`run_int8_moe_eager` 对 `T>16` 自动按 16-token 子块处理（原生
+  T>16 CCE kernel 仍是后续优化）。
+- **多请求状态槽**：vLLM wrapper 把 `input_batch.idx_mapping_np` 作为
+  `state_slots` 写入 model inputs；`Qwen4ForCausalLM/TextModel/DecoderLayer/
+  GDN/QSA/PLE` 全链路按稳定 slot 索引 KV/GDN/PLE/快照/ngram 状态，不再假设
+  固定路径 `req=0` 或 batch 下标；`reset_state(slot)` 支持按请求清理。
+  - 多请求 MTP draft 尚未批量化：`max_num_seqs>1` 且启用 MTP 时 wrapper 直接
+    报错，要求单请求或 `SPEC_CONFIG=0`；单请求 MTP 图也不支持长上下文。
+- **长 chunk 回滚快照收敛**：`QWEN4_910A_SNAPSHOT_TAIL`（默认 2，`all`/`-1`
+  恢复旧行为）只保留 chunk 末尾若干 token 的 GDN SSM/PLE conv 快照，避免
+  chunk 增大后按 token clone 整份 GDN 状态（TP4 约 15 MiB/rank/token，
+  chunk=1024 会达到 ~15 GiB/rank）。MTP k=1 只需末尾 2 个 token。
+- **图与长上下文隔离**：`QWEN4_910A_GRAPH_MAX_LEN` 默认 1024；超过时 target/
+  draft 手工图和 `decode_kv_pad` 固定窗口关闭，改用 eager blockwise；否则
+  `decode_kv_pad` 仍按原逻辑计算（上限 32768）。
+- **eager int8 打包**：`QWEN4_910A_PACK_INT8_EAGER=1` 在 `load_weights` 末尾
+  调用 `pack_experts_inplace`，无图长上下文/多请求路径也能走真 int8 CCE
+  MoE kernel（`EXPERTS_INT8=w8a8`）。
+
+**验证**：
+
+- CPU `tests/test_longctx_qsa.py`：N=540 dense vs blockwise 最大误差
+  **1.19e-7**；270+270 chunked **0.0**；540 上下文后 4 步 decode
+  **5.96e-8**；两请求 batch（非连续 slot `[3,7]`）prefill/decode **0 / 0**；
+  固定路径 slot `[5]` vs `[0]` **0.0**；GDN 快照仅保留 2 个；PASS。
+- CPU `tests/test_prefill_fixed.py` / `tests/test_core.py`：PASS
+  （maxdiff 0 / 1.19e-7）。
+- NPU `tests/test_longctx_npu_chunks.py`：540 token = 34 个 P=16 chunk +
+  4 步 eager decode，NPU vs CPU maxdiff **3.39e-3**（tiny fp32，tol 5e-3）。
+  首次新算子 TBE 编译需要数分钟；缓存后脚本整体约 30 s（含 CPU 参考）。
+- NPU `scripts/test_int8_moe.py` 增加 T=32 用例（走 16-token 子块）：I=128
+  maxdiff 0.00211 / cos **0.999942**，PASS。
+- **真机服务（TP4，真 int8，`MAX_MODEL_LEN=2048 MAX_NUM_SEQS=2
+  MAX_BATCHED_TOKENS=16 SPEC_CONFIG=0 GRAPH_DECODE=0
+  QWEN4_910A_GRAPH_MAX_LEN=1024 QWEN4_910A_PACK_INT8_EAGER=1`）**：
+  - 权重 11.67 GiB/卡，40 层 int8 MoE 成功在 load 时打包；启动约 93 s
+    （暖缓存约 76 s），首次 5-token 请求约 89 s（新 blockwise 算子冷编译），
+    重复 2.3 s；
+  - **801-token prompt**（`max_tokens=8`）首次 73.2 s、重复 **26.7 s**，
+    输出连贯（按 16-token chunk 外推 1M prefill 仍需约 9 h，必须有
+    CCE/图化大 chunk 与稀疏/FA 内核）；
+  - **2 路并发**（106/121 token prompt，`max_tokens=16`）：首次 75.0/77.2 s
+    （legacy 多请求形状冷编译），重复 **10.1/12.3 s wall**，两路输出均正确；
+    说明 `state_slots` 多请求路径在 vLLM 运行时可用，但多请求 prefill/decode
+    仍走 legacy 动态形状与 16 行 padding，需要后续 batched fixed path 与
+    batched decode 内核才能谈吞吐；
+  - 并发首次日志出现一次 `[Check][offset] storage_offset=0 failed` 警告
+    （未观察到数值错误，待排查零拷贝 view/切片来源）。
+
+**仍未完成（下一阶段）**：TBE/TIK 可变长 blockwise FA prefill/decode 内核与
+paged KV；大 chunk CCE GDN 扫描；多请求固定 prefill/batched decode；MTP
+多请求与长上下文适配；KV 量化/分片/offload；1M 精度与稀疏 indexer。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度首次编译：已解决（2026-12-25，见 3.12）**：GDN/QSA/PLE
@@ -861,16 +934,25 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
    MTP 建图仍为服务首个请求约 59.6 s；1-token prompt 首次约 2.35 s
    （draft T=1 旧路径，未预热）后恢复 0.49 s。多请求并发
    （`MAX_NUM_SEQS>1`）与 `q_len>16` 的单个 chunk 仍走 legacy 路径，尚未系统验证。
-2. **QSA decode 固定窗口**：默认按 `max_model_len` 取 2 的幂（512 配置→512）；
-   增大 `max_model_len`（如 32k）会使 pad=32768，QSA 状态显存与 decode attention 计算增加，
-   建议后续实现分批 pad/稀疏读取，而不是一次性 32768。
+   2026-12-26 更新（见 3.13）：状态槽、>512 blockwise QSA 与 2 路并发已打通；
+   但多请求仍走 legacy 动态形状，首次并发请求需约 75 s 冷编译，稳态延迟未优化。
+2. **QSA 固定窗口与长上下文**：默认 512 配置仍用 `decode_kv_pad=512` 的
+   dense fast path + 手工图；`max_model_len > QWEN4_910A_GRAPH_MAX_LEN`（默认
+   1024）时关闭图并改用 eager blockwise QSA。blockwise 目前是纯 torch 实现，
+   上下文增长只改变块循环次数、不重编译，但 1M 每步仍需大量 Python/算子
+   launch，必须替换为 TBE/TIK 可变长 blockwise FA + paged KV；32k/1M 仍不能
+   直接部署。
 3. **logprobs 请求**：vLLM/V2 的 Triton logprob kernel 在 910A 上不可用，带 `logprobs`
    的请求仍会触发 EngineCore 失败；尚未补 torch fallback。
 4. **非 greedy 采样性能**：为保证 TP rank 一致，非 greedy 在 CPU 做 Gumbel-max
    （每 token 约几 ms + D2H/H2D），对 250ms/token 的 decode 占比小；
    若未来 batch 增大可改带 seed 的 NPU kernel。
 5. **`MAX_NUM_SEQS=1` 基线**：单请求 decode 快路径覆盖最好；多并发请求会走
-   旧 fallback，延迟/正确性尚未系统测试。本次 TP4×2 的并发吞吐来自两个独立副本。
+   旧 legacy 路径。2026-12-26 已用 TP4 真 int8、`MAX_NUM_SEQS=2` 验证两路
+   并发 prefill/decode 正确（状态槽按 `idx_mapping` 隔离，暖缓存 wall
+   10.1/12.3 s，含 106/121 token prompt + 16 decode）；但多请求 prefill/decode
+   还是逐请求 Python 循环与 16 行 bucket padding，首次并发冷编译约 75 s，
+   MTP 多请求未支持（wrapper 对 `max_num_seqs>1` 且启用 MTP 直接报错）。
 6. **手工 `aclmdlRI` 图而非 ACLGraph**：910A 当前驱动/固件下 `torch.npu.NPUGraph`
    与 `aclmdlRICaptureBegin` 均失败；已实现手工 `aclmdlRIBuildBegin` 建图
    （见 3.6），但图按固定 T / 形状特化，首次构建约 90 s，且 target/draft 图与

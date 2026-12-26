@@ -138,6 +138,31 @@ def run_int8_moe_eager(
     K = int(top_k)
     I = int(local_intermediate)
     H = int(hidden_size)
+    if T > 16:
+        if I % 32 != 0 or H % 256 != 0:
+            raise RuntimeError(
+                f"unsupported int8 eager MoE geometry T={T} I={I} H={H}"
+            )
+        # The CCE prep kernel stages up to 16 tokens in one M=16 fractal.
+        # Larger prefill chunks are processed in 16-token sub-chunks so the
+        # fixed-shape prefill path can keep P > 16 without hitting the geometry
+        # guard; a native T>16 kernel is a separate optimization.
+        out = torch.empty(T, H, dtype=torch.float16, device=x.device)
+        for s in range(0, T, 16):
+            e = min(s + 16, T)
+            out[s:e].copy_(
+                run_int8_moe_eager(
+                    experts,
+                    x[s:e],
+                    ids[s * K : e * K],
+                    topk_w[s * K : e * K],
+                    top_k,
+                    local_intermediate,
+                    hidden_size,
+                    num_experts,
+                )
+            )
+        return out
     if T <= 0 or T > 16 or I % 32 != 0 or H % 256 != 0:
         raise RuntimeError(
             f"unsupported int8 eager MoE geometry T={T} I={I} H={H}"

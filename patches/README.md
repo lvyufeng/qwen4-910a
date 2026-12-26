@@ -147,6 +147,25 @@ python scripts/install_qwen4_vllm.py
   ≤1.19e-7；真机 TP4 实测 10/15/43 token 首次 prefill 从 37.7/37.5/49.1 s
   降到 1.28/1.29/3.78 s（服务首个请求约 59.6 s 为 MTP 建图，一次性）。
 
+## 长上下文与多请求基础（2026-12-26）
+
+- QSA 支持固定 tile 的 blockwise online-softmax（`QWEN4_QSA_BLOCKWISE=auto`
+  默认：`decode_kv_pad==0` 或 `total>512` 时启用；`=0/=1` 强制关闭/开启；
+  `QWEN4_QSA_KV_BLOCK` 默认 256，`QWEN4_QSA_QUERY_BLOCK` 默认 16）。
+- 固定 prefill 改为使用整个 bucket 宽度 `P=t_total`，`QWEN4_910A_PREFILL_PAD`
+  仅作为最小 bucket；`QWEN4_910A_SNAPSHOT_TAIL` 默认 2 控制 GDN/PLE 回滚快照
+  只保留末尾 token（`all`/`-1` 恢复旧行为）。
+- 多请求状态槽由 vLLM `input_batch.idx_mapping_np` 传入 `state_slots`；
+  核心 GDN/QSA/PLE 按 slot 保存状态并支持 `reset_state(slot)`。
+- 长上下文隔离：`QWEN4_910A_GRAPH_MAX_LEN` 默认 1024，超过时关闭 target/draft
+  图并令 `decode_kv_pad=0` 走 eager blockwise；`max_num_seqs>1` 也会关闭图，
+  且目前禁止同时启用 MTP（多请求 MTP 尚未批量化）。
+- `QWEN4_910A_PACK_INT8_EAGER=1`：在 `load_weights` 末尾打包真 int8 专家权重，
+  使无图 eager 路径也能走 CCE int8 MoE kernel；`run_int8_moe_eager` 对 `T>16`
+  自动按 16-token 子块处理（性能待原生 T>16 kernel 优化）。
+- 测试：CPU `python tests/test_longctx_qsa.py`；NPU/CPU 对比
+  `python tests/test_longctx_npu_chunks.py`（首次新算子 TBE 编译较慢）。
+
 ## 备注
 
 - 模型文本配置通过 `scripts/prepare_qwen4_text_config.py` 生成（禁用 mRoPE）。

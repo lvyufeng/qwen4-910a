@@ -46,6 +46,68 @@ _TORCH_NPU_RMS = None
 _PREFILL_FIXED_LOGGED: set[tuple[int, ...]] = set()
 
 
+def _env_flag(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default) not in ("", "0", "false", "False")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _qsa_blockwise_mode() -> str:
+    return os.environ.get("QWEN4_QSA_BLOCKWISE", "auto").strip().lower()
+
+
+def _qsa_kv_block() -> int:
+    return max(16, _env_int("QWEN4_QSA_KV_BLOCK", 256))
+
+
+def _qsa_query_block() -> int:
+    return max(1, _env_int("QWEN4_QSA_QUERY_BLOCK", 16))
+
+
+def _snapshot_tail() -> int:
+    """Number of trailing tokens whose rollback state is retained.
+
+    Eager prefill used to clone the full GDN SSM state (and PLE conv window)
+    for every token in the chunk.  That is needed only for speculative
+    verification rollback (a handful of trailing tokens); for long prefill
+    chunks it becomes O(chunk * state) and explodes HBM.  ``-1``/``all`` keeps
+    the legacy full-chunk snapshots.
+    """
+    raw = os.environ.get("QWEN4_910A_SNAPSHOT_TAIL", "2").strip().lower()
+    if raw in ("all", "-1", "full"):
+        return 1 << 30
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 2
+
+
+def _slot_ids(num_reqs: int, state_slots: list[int] | None) -> list[int]:
+    if state_slots is None:
+        return list(range(num_reqs))
+    return [int(x) for x in state_slots]
+
+
+def _repeat_heads_interleaved(x: torch.Tensor, ratio: int) -> torch.Tensor:
+    """GQA head expansion without the 910A TBE RepeatInterleave limit.
+
+    ``torch.repeat_interleave(..., dim=1)`` lowers to a TBE kernel whose
+    copy length overflows the 4095-repeat limit for long prefill chunks
+    (observed at T=540 with a tiny model, and any T>~512 on 910A).  The
+    expand+reshape form keeps the exact same a,a,b,b,... head order and
+    avoids that TBE op.
+    """
+    if ratio == 1:
+        return x
+    t, h, d = x.shape
+    return x[:, :, None, :].expand(t, h, ratio, d).reshape(t, h * ratio, d)
+
+
 def _rms_norm_op(
     x: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> torch.Tensor:
@@ -103,44 +165,45 @@ def _fixed_prefill_shape(
     if int(qsl_cpu[0]) != 0:
         return None
     q_len = int(qsl_cpu[1]) - int(qsl_cpu[0])
-    try:
-        pad_len = int(os.environ.get("QWEN4_910A_PREFILL_PAD", "16"))
-    except ValueError:
-        pad_len = 16
+    pad_min = _env_int("QWEN4_910A_PREFILL_PAD", 16)
     if q_len <= 1:
         return None
-    if pad_len <= 1 or q_len > pad_len:
+    if q_len > int(t_total):
         if os.environ.get("QWEN4_910A_PREFILL_DEBUG", "0") not in (
             "",
             "0",
             "false",
             "False",
         ):
-            key = (int(t_total), q_len, int(computed_cpu[0]), pad_len, 0)
+            key = (int(t_total), q_len, int(computed_cpu[0]), pad_min, 0)
             if key not in _PREFILL_FIXED_LOGGED:
                 _PREFILL_FIXED_LOGGED.add(key)
                 print(
                     f"[prefill-fixed] OFF t_total={t_total} q_len={q_len} "
-                    f"comp={computed_cpu[0]} P={pad_len} (q_len>P)",
+                    f"comp={computed_cpu[0]} pad_min={pad_min} (q_len>t_total)",
                     flush=True,
                 )
         return None
-    if int(t_total) < pad_len:
+    if int(t_total) < pad_min:
         if os.environ.get("QWEN4_910A_PREFILL_DEBUG", "0") not in (
             "",
             "0",
             "false",
             "False",
         ):
-            key = (int(t_total), q_len, int(computed_cpu[0]), pad_len, 1)
+            key = (int(t_total), q_len, int(computed_cpu[0]), pad_min, 1)
             if key not in _PREFILL_FIXED_LOGGED:
                 _PREFILL_FIXED_LOGGED.add(key)
                 print(
                     f"[prefill-fixed] OFF t_total={t_total} q_len={q_len} "
-                    f"comp={computed_cpu[0]} P={pad_len} (t_total<P)",
+                    f"comp={computed_cpu[0]} pad_min={pad_min} (t_total<pad_min)",
                     flush=True,
                 )
         return None
+    # The vLLM wrapper buckets every prefill chunk to a fixed token
+    # bucket.  Treat the bucket width itself as the fixed shape P (P=16 in
+    # the 512-context config, larger when max_num_batched_tokens is raised).
+    pad_len = int(t_total)
     if os.environ.get("QWEN4_910A_PREFILL_DEBUG", "0") not in (
         "",
         "0",
@@ -667,21 +730,29 @@ class Qwen4GDN(nn.Module):
             self._norm_w32_cache = cache
         return cache[1]
 
-    def reset_state(self) -> None:
-        self._states.clear()
-        self._state_pos.clear()
-        self._snapshots.clear()
+    def reset_state(self, slot: int | None = None) -> None:
+        if slot is None:
+            self._states.clear()
+            self._state_pos.clear()
+            self._snapshots.clear()
+        else:
+            slot = int(slot)
+            self._states.pop(slot, None)
+            self._state_pos.pop(slot, None)
+            self._snapshots.pop(slot, None)
 
     def forward(
         self,
         x: torch.Tensor,
         qsl_cpu: list[int],
         computed_cpu: list[int],
+        state_slots: list[int] | None = None,
     ) -> torch.Tensor:
         t_total, hidden = x.shape
         fixed = _fixed_prefill_shape(t_total, qsl_cpu, computed_cpu)
         if fixed is not None:
-            return self._forward_prefill_fixed(x, fixed)
+            slot = _slot_ids(1, state_slots)[0] if state_slots is not None else 0
+            return self._forward_prefill_fixed(x, fixed, slot)
         pa = _prof_active()
         if pa:
             t_proj = time.perf_counter()
@@ -701,14 +772,16 @@ class Qwen4GDN(nn.Module):
         w_conv = self.conv1d.weight
 
         num_reqs = len(computed_cpu)
+        slots = _slot_ids(num_reqs, state_slots)
         for req in range(num_reqs):
             start = int(qsl_cpu[req])
             end = int(qsl_cpu[req + 1])
             if end <= start:
                 continue
+            slot = slots[req]
             comp = int(computed_cpu[req])
             q_len = end - start
-            state = self._states.get(req)
+            state = self._states.get(slot)
             if state is None or comp == 0:
                 if pa:
                     t_conv = time.perf_counter()
@@ -726,18 +799,18 @@ class Qwen4GDN(nn.Module):
                     device=x.device,
                 )
                 state = [conv_state, ssm]
-                self._states[req] = state
-                self._state_pos[req] = 0
-                self._snapshots[req] = {}
+                self._states[slot] = state
+                self._state_pos[slot] = 0
+                self._snapshots[slot] = {}
                 if pa:
                     _prof_add("gdn_state", time.perf_counter() - t_conv)
             else:
-                cur_end = self._state_pos.get(req, comp)
+                cur_end = self._state_pos.get(slot, comp)
                 if comp < cur_end:
-                    snap = self._snapshots.get(req, {}).get(comp)
+                    snap = self._snapshots.get(slot, {}).get(comp)
                     if snap is not None:
                         state = [snap[0].clone(), snap[1].clone()]
-                        self._states[req] = state
+                        self._states[slot] = state
             conv_state, ssm = state
 
             # causal depthwise conv over the chunk (with rolling state)
@@ -770,8 +843,8 @@ class Qwen4GDN(nn.Module):
             )
             q = q * qk_scale
             if ratio != 1:
-                q = q.repeat_interleave(ratio, dim=1)
-                k = k.repeat_interleave(ratio, dim=1)
+                q = _repeat_heads_interleaved(q, ratio)
+                k = _repeat_heads_interleaved(k, ratio)
 
             a_s = a[start:end].float() + self._dt_bias32().unsqueeze(0)
             g = self._a_neg().unsqueeze(0) * F.softplus(a_s)  # [q_len, HV]
@@ -791,14 +864,17 @@ class Qwen4GDN(nn.Module):
             )
             snapshots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
             conv_keep = self.conv_kernel - 1
+            snap_tail = _snapshot_tail()
+            snap_start = max(0, q_len - snap_tail)
             for t in range(q_len):
-                if conv_keep > 0:
-                    conv_snap = xin[t : t + conv_keep].clone()
-                else:
-                    conv_snap = torch.empty(
-                        0, self.qkv_local, dtype=x.dtype, device=x.device
-                    )
-                snapshots[comp + t] = (conv_snap, ssm.clone())
+                if t >= snap_start:
+                    if conv_keep > 0:
+                        conv_snap = xin[t : t + conv_keep].clone()
+                    else:
+                        conv_snap = torch.empty(
+                            0, self.qkv_local, dtype=x.dtype, device=x.device
+                        )
+                    snapshots[comp + t] = (conv_snap, ssm.clone())
                 decay = torch.exp(g[t]).view(self.local_v_heads, 1, 1)
                 ssm.mul_(decay)
                 kt = k[t]  # [HV, K]
@@ -808,8 +884,8 @@ class Qwen4GDN(nn.Module):
                 ssm.add_(vhat.unsqueeze(-1) * kt.unsqueeze(1))
                 qt = q[t]  # [HV, K]
                 o[t] = torch.bmm(ssm, qt.unsqueeze(-1)).squeeze(-1)
-            self._snapshots[req] = snapshots
-            self._state_pos[req] = comp + q_len
+            self._snapshots[slot] = snapshots
+            self._state_pos[slot] = comp + q_len
             if pa:
                 _prof_add("gdn_recur", time.perf_counter() - t_rec)
 
@@ -827,6 +903,7 @@ class Qwen4GDN(nn.Module):
         self,
         x: torch.Tensor,
         fixed: tuple[int, int, int],
+        slot: int = 0,
     ) -> torch.Tensor:
         """Fixed-shape prefill path (see :func:`_fixed_prefill_shape`).
 
@@ -838,7 +915,7 @@ class Qwen4GDN(nn.Module):
         P, q_len, comp = fixed
         t_total, hidden = x.shape
         pa = _prof_active()
-        req = 0
+        req = slot
         if pa:
             t_proj = time.perf_counter()
         x_p = x[:P]
@@ -919,8 +996,8 @@ class Qwen4GDN(nn.Module):
         q, k = qk.split([self.local_k_heads, self.local_k_heads], dim=1)
         q = q * qk_scale
         if ratio != 1:
-            q = q.repeat_interleave(ratio, dim=1)
-            k = k.repeat_interleave(ratio, dim=1)
+            q = _repeat_heads_interleaved(q, ratio)
+            k = _repeat_heads_interleaved(k, ratio)
 
         a_s = a.float() + self._dt_bias32().unsqueeze(0)
         g = self._a_neg().unsqueeze(0) * F.softplus(a_s)  # [P, HV]
@@ -945,8 +1022,10 @@ class Qwen4GDN(nn.Module):
             device=x.device,
         )
         snapshots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        snap_tail = _snapshot_tail()
+        snap_start = max(0, q_len - snap_tail)
         for t in range(P):
-            if t < q_len:
+            if t < q_len and t >= snap_start:
                 if keep > 0:
                     conv_snap = xin[t : t + keep].clone()
                 else:
@@ -1093,8 +1172,11 @@ class Qwen4Attention(nn.Module):
             self._fused_qkv_ver = ver
         return self._fused_qkv
 
-    def reset_state(self) -> None:
-        self._kv_states.clear()
+    def reset_state(self, slot: int | None = None) -> None:
+        if slot is None:
+            self._kv_states.clear()
+        else:
+            self._kv_states.pop(int(slot), None)
 
     def _apply_rope(
         self, q: torch.Tensor, k: torch.Tensor, positions: torch.Tensor
@@ -1129,17 +1211,192 @@ class Qwen4Attention(nn.Module):
             torch.cat([k_rot_o, k_pass], dim=-1),
         )
 
+    def _ensure_kv_state(
+        self,
+        slot: int,
+        comp: int,
+        write_len: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        min_cap: int = 0,
+    ) -> list[torch.Tensor]:
+        """Allocate/grow the flat KV buffer in fixed KV-block multiples."""
+        block = _qsa_kv_block()
+        dec_pad = int(getattr(self, "decode_kv_pad", 0) or 0)
+        min_cap = max(
+            int(min_cap),
+            comp + write_len,
+            dec_pad if dec_pad > 0 else 0,
+        )
+        cap_needed = max(block, ((min_cap + block - 1) // block) * block)
+        state = self._kv_states.get(slot)
+        if state is None or comp == 0:
+            state = [
+                torch.zeros(
+                    cap_needed,
+                    self.local_kv_heads,
+                    self.head_dim,
+                    dtype=dtype,
+                    device=device,
+                ),
+                torch.zeros(
+                    cap_needed,
+                    self.local_kv_heads,
+                    self.head_dim,
+                    dtype=dtype,
+                    device=device,
+                ),
+            ]
+            self._kv_states[slot] = state
+        elif state[0].shape[0] < cap_needed:
+            old_cap = int(state[0].shape[0])
+            cap = max(
+                cap_needed,
+                ((old_cap * 2 + block - 1) // block) * block,
+            )
+            new_k = torch.zeros(
+                cap,
+                self.local_kv_heads,
+                self.head_dim,
+                dtype=dtype,
+                device=device,
+            )
+            new_v = torch.zeros(
+                cap,
+                self.local_kv_heads,
+                self.head_dim,
+                dtype=dtype,
+                device=device,
+            )
+            valid = min(int(comp), old_cap)
+            if valid > 0:
+                new_k[:valid] = state[0][:valid]
+                new_v[:valid] = state[1][:valid]
+            state = [new_k, new_v]
+            self._kv_states[slot] = state
+        return state
+
+    def _blockwise_attention(
+        self,
+        q: torch.Tensor,
+        kb: torch.Tensor,
+        vb: torch.Tensor,
+        comp: int,
+        q_len: int,
+    ) -> torch.Tensor:
+        """Causal blockwise attention over a flat KV buffer.
+
+        Every matmul/softmax tile has a static shape (``q_block x kv_block``);
+        the context length only changes the Python loop count, not tensor
+        shapes, so growing the sequence to 128k/1M does not trigger a new
+        ACLNN/TBE shape compile.  Rows of ``q`` at/after ``q_len`` are treated
+        as padded queries and their outputs are ignored by the caller.
+        """
+        if q_len <= 0:
+            return torch.zeros_like(q)
+        lq = int(q.shape[0])
+        block = _qsa_kv_block()
+        # Single-token decode must not pay for 16 padded query rows; larger
+        # prefill/decode batches keep a fixed query tile.
+        q_block = 1 if lq == 1 else _qsa_query_block()
+        num_q_blocks = (lq + q_block - 1) // q_block
+        padded_q = num_q_blocks * q_block
+        if padded_q != lq:
+            q_pad = q.new_zeros((padded_q,) + tuple(q.shape[1:]))
+            q_pad[:lq] = q
+        else:
+            q_pad = q
+        out = torch.zeros_like(q_pad)
+        total = int(comp) + int(q_len)
+        num_kv_blocks = max(1, (total + block - 1) // block)
+        gqa = self.local_heads // self.local_kv_heads
+        hidden_heads = self.local_heads
+        head_dim = self.head_dim
+        device = q.device
+        neg_big = -1.0e30
+        last_valid_pos = int(comp) + int(q_len) - 1
+        for qbi in range(num_q_blocks):
+            qs = qbi * q_block
+            q_seg = q_pad[qs : qs + q_block].float().permute(1, 0, 2)
+            q_rows = torch.arange(
+                qs, qs + q_block, dtype=torch.long, device=device
+            )
+            q_pos = torch.where(
+                q_rows < q_len,
+                q_rows + int(comp),
+                torch.full_like(q_rows, last_valid_pos),
+            )
+            m = torch.full(
+                (hidden_heads, q_block, 1),
+                neg_big,
+                dtype=torch.float32,
+                device=device,
+            )
+            l = torch.zeros(
+                (hidden_heads, q_block, 1),
+                dtype=torch.float32,
+                device=device,
+            )
+            o = torch.zeros(
+                (hidden_heads, q_block, head_dim),
+                dtype=torch.float32,
+                device=device,
+            )
+            for bi in range(num_kv_blocks):
+                ks = bi * block
+                k_b = kb[ks : ks + block]
+                v_b = vb[ks : ks + block]
+                if gqa != 1:
+                    k_b = _repeat_heads_interleaved(k_b, gqa)
+                    v_b = _repeat_heads_interleaved(v_b, gqa)
+                kh = k_b.float().permute(1, 0, 2)
+                vh = v_b.float().permute(1, 0, 2)
+                scores = torch.matmul(q_seg, kh.transpose(-1, -2)) * self.scale
+                k_pos = torch.arange(
+                    ks, ks + block, dtype=torch.long, device=device
+                )
+                valid = (k_pos.unsqueeze(0) <= q_pos.unsqueeze(1)) & (
+                    k_pos.unsqueeze(0) < total
+                )
+                scores = scores.masked_fill(~valid.unsqueeze(0), neg_big)
+                block_max = scores.amax(dim=-1, keepdim=True)
+                m_new = torch.maximum(m, block_max)
+                alpha = torch.exp(m - m_new)
+                p = torch.exp(scores - m_new)
+                l = l * alpha + p.sum(dim=-1, keepdim=True)
+                o = o * alpha + torch.matmul(p, vh)
+                m = m_new
+            out[qs : qs + q_block] = (
+                (o / l.clamp_min(1.0e-30)).permute(1, 0, 2).to(q.dtype)
+            )
+        return out[:lq]
+
+    def _use_blockwise(self, total: int) -> bool:
+        mode = _qsa_blockwise_mode()
+        if mode in ("1", "true", "on", "yes"):
+            return True
+        if mode in ("0", "false", "off", "no"):
+            return False
+        dec_pad = int(getattr(self, "decode_kv_pad", 0) or 0)
+        # When graphs are disabled for a long-context config the wrapper
+        # leaves decode_kv_pad at 0: use blockwise tiles for every eager
+        # prefill/decode shape so growing context never compiles a new power
+        # of two.  The short-context graph config keeps its fast dense path.
+        return dec_pad == 0 or total > 512 or dec_pad > 2048
+
     def forward(
         self,
         x: torch.Tensor,
         positions: torch.Tensor,
         qsl_cpu: list[int],
         computed_cpu: list[int],
+        state_slots: list[int] | None = None,
     ) -> torch.Tensor:
         t_total, _ = x.shape
         fixed = _fixed_prefill_shape(t_total, qsl_cpu, computed_cpu)
         if fixed is not None:
-            return self._forward_prefill_fixed(x, positions, fixed)
+            slot = _slot_ids(1, state_slots)[0] if state_slots is not None else 0
+            return self._forward_prefill_fixed(x, positions, fixed, slot)
         pa = _prof_active()
         if pa:
             t_proj = time.perf_counter()
@@ -1160,8 +1417,8 @@ class Qwen4Attention(nn.Module):
         out = torch.zeros(
             t_total, self.local_heads, self.head_dim, dtype=x.dtype, device=x.device
         )
-        gqa_ratio = self.local_heads // self.local_kv_heads
         num_reqs = len(computed_cpu)
+        slots = _slot_ids(num_reqs, state_slots)
         if pa:
             t_attn = time.perf_counter()
         for req in range(num_reqs):
@@ -1169,99 +1426,64 @@ class Qwen4Attention(nn.Module):
             end = int(qsl_cpu[req + 1])
             if end <= start:
                 continue
+            slot = slots[req]
             comp = int(computed_cpu[req])
             q_len = end - start
             need = comp + q_len
-            # Round the attention K/V read length up to a power of two
-            # (minimum 16).  The 910A ACLNN/TBE compiler compiles a new kernel
-            # set for every value of N (the K/V length) in the QK^T matmul and
-            # softmax, so using the exact growing sequence length would pay a
-            # compile penalty on every decode step.  Unused K/V slots are
-            # masked out below.
-            decode_kv_pad = getattr(self, "decode_kv_pad", 0)
-            if (q_len == 1 or comp > 0) and decode_kv_pad > 0:
-                # Decode always uses one fixed K/V window so generation never
-                # hits a new ACLNN kernel shape at 16/32/64/... tokens.  The
-                # same fixed window is used for multi-token speculative
-                # verification batches (comp > 0): otherwise every power of
-                # two past 16 would trigger a fresh ~12s kernel compilation.
-                need_pad = decode_kv_pad
-                while need_pad < need:
-                    need_pad *= 2
-            else:
-                need_pad = 16
-                while need_pad < need:
-                    need_pad *= 2
-            state = self._kv_states.get(req)
-            if state is None or comp == 0:
-                cap = max(need_pad, 64, decode_kv_pad)
-                state = [
-                    torch.zeros(
-                        cap,
-                        self.local_kv_heads,
-                        self.head_dim,
-                        dtype=x.dtype,
-                        device=x.device,
-                    ),
-                    torch.zeros(
-                        cap,
-                        self.local_kv_heads,
-                        self.head_dim,
-                        dtype=x.dtype,
-                        device=x.device,
-                    ),
-                ]
-                self._kv_states[req] = state
-            elif state[0].shape[0] < need_pad:
-                old_cap = state[0].shape[0]
-                cap = max(need_pad, old_cap * 2)
-                new_k = torch.zeros(
-                    cap,
-                    self.local_kv_heads,
-                    self.head_dim,
-                    dtype=x.dtype,
-                    device=x.device,
-                )
-                new_v = torch.zeros(
-                    cap,
-                    self.local_kv_heads,
-                    self.head_dim,
-                    dtype=x.dtype,
-                    device=x.device,
-                )
-                valid = min(comp, old_cap)
-                new_k[:valid] = state[0][:valid]
-                new_v[:valid] = state[1][:valid]
-                state = [new_k, new_v]
-                self._kv_states[req] = state
-
+            use_bi = self._use_blockwise(need)
+            decode_kv_pad = int(getattr(self, "decode_kv_pad", 0) or 0)
+            need_pad = 0
+            dense_reserve = 0
+            if not use_bi:
+                if (q_len == 1 or comp > 0) and decode_kv_pad > 0:
+                    need_pad = decode_kv_pad
+                    while need_pad < need:
+                        need_pad *= 2
+                else:
+                    need_pad = 16
+                    while need_pad < need:
+                        need_pad *= 2
+                dense_reserve = max(need_pad, 64, decode_kv_pad)
+            state = self._ensure_kv_state(
+                slot,
+                comp,
+                q_len,
+                x.dtype,
+                x.device,
+                min_cap=dense_reserve,
+            )
             kb, vb = state
             kb[comp:need] = k[start:end]
             vb[comp:need] = v[start:end]
-
-            k_all = kb[:need_pad]
-            v_all = vb[:need_pad]
-            if gqa_ratio != 1:
-                k_all = k_all.repeat_interleave(gqa_ratio, dim=1)
-                v_all = v_all.repeat_interleave(gqa_ratio, dim=1)
-            # [H, q_len, D] and [H, need, D]
-            qh = q[start:end].float().permute(1, 0, 2)
-            kh = k_all.float().permute(1, 0, 2)
-            vh = v_all.float().permute(1, 0, 2)
-            scores = torch.matmul(qh, kh.transpose(-1, -2)) * self.scale
-            # Causal mask over the padded K/V window.  Keys after the current
-            # query position (including the padding beyond `need`) are masked.
-            q_pos = comp + torch.arange(
-                q_len, dtype=torch.long, device=x.device
-            ).view(q_len, 1)
-            k_pos = torch.arange(
-                need_pad, dtype=torch.long, device=x.device
-            ).view(1, need_pad)
-            mask = k_pos > q_pos
-            scores = scores.masked_fill(mask.unsqueeze(0), float("-inf"))
-            probs = torch.softmax(scores, dim=-1)
-            o = torch.matmul(probs, vh)  # [H, q_len, D]
-            out[start:end] = o.permute(1, 0, 2).to(out.dtype)
+            if use_bi:
+                out[start:end] = self._blockwise_attention(
+                    q[start:end], kb, vb, comp, q_len
+                ).to(out.dtype)
+            else:
+                # Dense short-context fast path (<=512 tokens in the default
+                # 512-context config).  The long-context path above never
+                # relies on the fixed decode window.
+                gqa_ratio = self.local_heads // self.local_kv_heads
+                k_all = kb[:need_pad]
+                v_all = vb[:need_pad]
+                if gqa_ratio != 1:
+                    k_all = _repeat_heads_interleaved(k_all, gqa_ratio)
+                    v_all = _repeat_heads_interleaved(v_all, gqa_ratio)
+                qh = q[start:end].float().permute(1, 0, 2)
+                kh = k_all.float().permute(1, 0, 2)
+                vh = v_all.float().permute(1, 0, 2)
+                scores = torch.matmul(qh, kh.transpose(-1, -2)) * self.scale
+                q_pos = comp + torch.arange(
+                    q_len, dtype=torch.long, device=x.device
+                ).view(q_len, 1)
+                k_pos = torch.arange(
+                    need_pad, dtype=torch.long, device=x.device
+                ).view(1, need_pad)
+                mask = k_pos > q_pos
+                scores = scores.masked_fill(mask.unsqueeze(0), float("-inf"))
+                probs = torch.softmax(scores, dim=-1)
+                o = torch.matmul(probs, vh)
+                out[start:end] = o.permute(1, 0, 2).to(out.dtype)
         if pa:
             _prof_add("qsa_attn", time.perf_counter() - t_attn)
 
@@ -1278,15 +1500,16 @@ class Qwen4Attention(nn.Module):
         x: torch.Tensor,
         positions: torch.Tensor,
         fixed: tuple[int, int, int],
+        slot: int = 0,
     ) -> torch.Tensor:
         """Fixed-shape prefill attention path.
 
-        Q/K/V projections, query/key/value tensors and the attention matmuls
-        all use the bucket length P (and a single fixed KV window) instead of
-        the actual prompt q_len.  The KV cache write also writes P rows at
-        ``comp``; rows past the valid prompt positions are causally masked for
-        every valid query and are overwritten by the next chunk, so the
-        attention result for valid tokens is unchanged.
+        Q/K/V projections and query blocks all use the bucket length P instead
+        of the actual prompt q_len.  Attention itself is blockwise over the
+        flat KV buffer, so the number of KV tiles grows with the real context
+        length without changing any per-tile tensor shape.  The KV write still
+        stores P rows at ``comp``; rows past the valid prompt positions are
+        causally masked and overwritten by the next chunk.
         """
         P, q_len, comp = fixed
         t_total = x.shape[0]
@@ -1308,88 +1531,13 @@ class Qwen4Attention(nn.Module):
         if pa:
             _prof_add("qsa_proj", time.perf_counter() - t_proj)
 
-        gqa_ratio = self.local_heads // self.local_kv_heads
-        dec_pad = int(getattr(self, "decode_kv_pad", 0) or 0)
-        if dec_pad > 0:
-            need_pad = max(dec_pad, P)
-        else:
-            need_pad = P
-            while need_pad < comp + q_len:
-                need_pad *= 2
-        req = 0
-        cap_needed = comp + P
-        state = self._kv_states.get(req)
-        if state is None or comp == 0:
-            cap = max(need_pad + P, cap_needed, 64)
-            state = [
-                torch.zeros(
-                    cap,
-                    self.local_kv_heads,
-                    self.head_dim,
-                    dtype=x.dtype,
-                    device=x.device,
-                ),
-                torch.zeros(
-                    cap,
-                    self.local_kv_heads,
-                    self.head_dim,
-                    dtype=x.dtype,
-                    device=x.device,
-                ),
-            ]
-            self._kv_states[req] = state
-        elif state[0].shape[0] < cap_needed:
-            old_cap = state[0].shape[0]
-            cap = max(need_pad + P, cap_needed, old_cap * 2)
-            new_k = torch.zeros(
-                cap,
-                self.local_kv_heads,
-                self.head_dim,
-                dtype=x.dtype,
-                device=x.device,
-            )
-            new_v = torch.zeros(
-                cap,
-                self.local_kv_heads,
-                self.head_dim,
-                dtype=x.dtype,
-                device=x.device,
-            )
-            valid_n = min(comp, old_cap)
-            new_k[:valid_n] = state[0][:valid_n]
-            new_v[:valid_n] = state[1][:valid_n]
-            state = [new_k, new_v]
-            self._kv_states[req] = state
+        state = self._ensure_kv_state(
+            slot, comp, P, x.dtype, x.device
+        )
         kb, vb = state
         kb[comp : comp + P] = k
         vb[comp : comp + P] = v
-        k_all = kb[:need_pad]
-        v_all = vb[:need_pad]
-        if gqa_ratio != 1:
-            k_all = k_all.repeat_interleave(gqa_ratio, dim=1)
-            v_all = v_all.repeat_interleave(gqa_ratio, dim=1)
-        qh = q.float().permute(1, 0, 2)  # [H, P, D]
-        kh = k_all.float().permute(1, 0, 2)  # [H, need_pad, D]
-        vh = v_all.float().permute(1, 0, 2)
-        scores = torch.matmul(qh, kh.transpose(-1, -2)) * self.scale
-        q_pos = comp + torch.arange(
-            P, dtype=torch.long, device=x.device
-        ).view(P, 1)
-        k_pos = torch.arange(
-            need_pad, dtype=torch.long, device=x.device
-        ).view(1, need_pad)
-        mask = k_pos > q_pos
-        scores = scores.masked_fill(mask.unsqueeze(0), float("-inf"))
-        probs = torch.softmax(scores, dim=-1)
-        o = torch.matmul(probs, vh)  # [H, P, D]
-        out = torch.zeros(
-            P,
-            self.local_heads,
-            self.head_dim,
-            dtype=x.dtype,
-            device=x.device,
-        )
-        out.copy_(o.permute(1, 0, 2).to(out.dtype))
+        out = self._blockwise_attention(q, kb, vb, comp, q_len).to(x.dtype)
         if pa:
             _prof_add("qsa_attn", time.perf_counter() - t_proj)
 
@@ -2021,11 +2169,18 @@ class Qwen4PLE(nn.Module):
         self._snapshots: dict[int, dict[int, torch.Tensor]] = {}
         self._ngram_ctx: dict[int, list[int]] = {}
 
-    def reset_state(self) -> None:
-        self._conv_states.clear()
-        self._state_pos.clear()
-        self._snapshots.clear()
-        self._ngram_ctx.clear()
+    def reset_state(self, slot: int | None = None) -> None:
+        if slot is None:
+            self._conv_states.clear()
+            self._state_pos.clear()
+            self._snapshots.clear()
+            self._ngram_ctx.clear()
+        else:
+            slot = int(slot)
+            self._conv_states.pop(slot, None)
+            self._state_pos.pop(slot, None)
+            self._snapshots.pop(slot, None)
+            self._ngram_ctx.pop(slot, None)
 
     def _apply_norm(self, norm: GroupedGemmaRMSNorm, x: torch.Tensor) -> torch.Tensor:
         return norm(x)
@@ -2037,10 +2192,12 @@ class Qwen4PLE(nn.Module):
         qsl_cpu: list[int],
         computed_cpu: list[int],
         ngram_context: torch.Tensor | None = None,
+        state_slots: list[int] | None = None,
     ) -> torch.Tensor:
         t_total = hidden_states.shape[0]
         fixed = _fixed_prefill_shape(t_total, qsl_cpu, computed_cpu)
         if fixed is not None:
+            slot = _slot_ids(1, state_slots)[0] if state_slots is not None else 0
             return self._forward_prefill_fixed(
                 hidden_states,
                 input_ids,
@@ -2048,11 +2205,14 @@ class Qwen4PLE(nn.Module):
                 computed_cpu,
                 ngram_context,
                 fixed,
+                slot,
             )
         ids_cpu = input_ids.detach().to("cpu", non_blocking=False).reshape(-1)
+        slots = _slot_ids(len(computed_cpu), state_slots)
         # Compute host embeddings per request chunk (ngram context resets at EOS).
         emb_chunks = []
         for req in range(len(computed_cpu)):
+            slot = slots[req]
             start = int(qsl_cpu[req])
             end = int(qsl_cpu[req + 1])
             q_len = end - start
@@ -2074,7 +2234,7 @@ class Qwen4PLE(nn.Module):
                     ) + ctx
                 ctx = ctx[-self.ngram_ctx_len :]
             else:
-                ctx = self._ngram_ctx.get(req)
+                ctx = self._ngram_ctx.get(slot)
                 if ctx is None:
                     ctx = [self.eos_token_id] * self.ngram_ctx_len
             tokens = ids_cpu[start:end].tolist()
@@ -2086,7 +2246,7 @@ class Qwen4PLE(nn.Module):
                 if self.ngram_ctx_len > 0
                 else []
             )
-            self._ngram_ctx[req] = seq_ctx
+            self._ngram_ctx[slot] = seq_ctx
             emb_chunks.append(
                 (start, end, self.ple_embedding.embed_ids(ngram_ids, hidden_states.device))
             )
@@ -2122,24 +2282,25 @@ class Qwen4PLE(nn.Module):
         conv_out = torch.zeros_like(norm_flat)
         w_conv = self.conv1d.weight.view(self.hc_hidden_size, self.conv_kernel)
         for req in range(len(computed_cpu)):
+            slot = slots[req]
             start = int(qsl_cpu[req])
             end = int(qsl_cpu[req + 1])
             q_len = end - start
             if q_len <= 0:
                 continue
             comp = int(computed_cpu[req])
-            if comp == 0 or req not in self._conv_states:
+            if comp == 0 or slot not in self._conv_states:
                 state = torch.zeros(
                     self.conv_state_len, self.hc_hidden_size,
                     dtype=hidden_states.dtype, device=hidden_states.device,
                 )
-                self._state_pos[req] = 0
-                self._snapshots[req] = {}
+                self._state_pos[slot] = 0
+                self._snapshots[slot] = {}
             else:
-                cur_end = self._state_pos.get(req, comp)
-                state = self._conv_states[req]
+                cur_end = self._state_pos.get(slot, comp)
+                state = self._conv_states[slot]
                 if comp < cur_end:
-                    snap = self._snapshots.get(req, {}).get(comp)
+                    snap = self._snapshots.get(slot, {}).get(comp)
                     if snap is not None:
                         state = snap
             xin = torch.cat([state, norm_flat[start:end]], dim=0)
@@ -2152,14 +2313,16 @@ class Qwen4PLE(nn.Module):
                 y = y + xin[off : off + q_len] * w_conv[:, j]
             conv_out[start:end] = F.silu(y.float()).to(hidden_states.dtype)
             if self.conv_state_len > 0:
-                self._snapshots[req] = {
+                snap_tail = _snapshot_tail()
+                snap_start = max(0, q_len - snap_tail)
+                self._snapshots[slot] = {
                     comp + t: xin[t : t + self.conv_state_len].clone()
-                    for t in range(q_len)
+                    for t in range(snap_start, q_len)
                 }
-                self._conv_states[req] = xin[-self.conv_state_len :].clone()
+                self._conv_states[slot] = xin[-self.conv_state_len :].clone()
             else:
-                self._snapshots[req] = {}
-            self._state_pos[req] = comp + q_len
+                self._snapshots[slot] = {}
+            self._state_pos[slot] = comp + q_len
         return gated_value.reshape(t_total, self.hc_hidden_size) + conv_out
 
     def _forward_prefill_fixed(
@@ -2170,6 +2333,7 @@ class Qwen4PLE(nn.Module):
         computed_cpu: list[int],
         ngram_context: torch.Tensor | None,
         fixed: tuple[int, int, int],
+        slot: int = 0,
     ) -> torch.Tensor:
         P, q_len, comp = fixed
         t_total = hidden_states.shape[0]
@@ -2186,7 +2350,7 @@ class Qwen4PLE(nn.Module):
                 ) + ctx
             ctx = ctx[-self.ngram_ctx_len :]
         else:
-            ctx = self._ngram_ctx.get(req)
+            ctx = self._ngram_ctx.get(slot)
             if ctx is None:
                 ctx = [self.eos_token_id] * self.ngram_ctx_len
         tokens = ids_cpu[:q_len].tolist()
@@ -2202,7 +2366,7 @@ class Qwen4PLE(nn.Module):
             )
         else:
             ids_p = ngram_ids
-        self._ngram_ctx[req] = (
+        self._ngram_ctx[slot] = (
             (ctx + tokens)[-self.ngram_ctx_len :]
             if self.ngram_ctx_len > 0
             else []
@@ -2231,20 +2395,20 @@ class Qwen4PLE(nn.Module):
             gated_value.reshape(P, self.hc_hidden_size)
         )
 
-        if comp == 0 or req not in self._conv_states:
+        if comp == 0 or slot not in self._conv_states:
             state = torch.zeros(
                 self.conv_state_len,
                 self.hc_hidden_size,
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-            self._state_pos[req] = 0
-            self._snapshots[req] = {}
+            self._state_pos[slot] = 0
+            self._snapshots[slot] = {}
         else:
-            cur_end = self._state_pos.get(req, comp)
-            state = self._conv_states[req]
+            cur_end = self._state_pos.get(slot, comp)
+            state = self._conv_states[slot]
             if comp < cur_end:
-                snap = self._snapshots.get(req, {}).get(comp)
+                snap = self._snapshots.get(slot, {}).get(comp)
                 if snap is not None:
                     state = snap
         xin = torch.cat([state, norm_flat], dim=0)  # [conv_state_len + P, hc*H]
@@ -2262,18 +2426,20 @@ class Qwen4PLE(nn.Module):
             y = y + xin[off : off + P] * w_conv[:, j]
         conv_out = F.silu(y.float()).to(hidden_states.dtype)
         if self.conv_state_len > 0:
-            self._snapshots[req] = {
+            snap_tail = _snapshot_tail()
+            snap_start = max(0, q_len - snap_tail)
+            self._snapshots[slot] = {
                 comp + t: xin[t : t + self.conv_state_len].clone()
-                for t in range(q_len)
+                for t in range(snap_start, q_len)
             }
             idx_keep = (
                 torch.arange(self.conv_state_len, device=hidden_states.device)
                 + q_len
             )
-            self._conv_states[req] = xin.index_select(0, idx_keep).clone()
+            self._conv_states[slot] = xin.index_select(0, idx_keep).clone()
         else:
-            self._snapshots[req] = {}
-        self._state_pos[req] = comp + q_len
+            self._snapshots[slot] = {}
+        self._state_pos[slot] = comp + q_len
 
         out = torch.zeros(
             t_total,
@@ -2370,6 +2536,7 @@ class Qwen4DecoderLayer(nn.Module):
         qsl_cpu: list[int],
         computed_cpu: list[int],
         ngram_context: torch.Tensor | None = None,
+        state_slots: list[int] | None = None,
     ):
         pa = _prof_active()
         attn_hc = self.attn_hyper_connection
@@ -2389,6 +2556,7 @@ class Qwen4DecoderLayer(nn.Module):
                 qsl_cpu,
                 computed_cpu,
                 ngram_context=ngram_context,
+                state_slots=state_slots,
             )
             if pa:
                 _prof_add("ple", time.perf_counter() - t0)
@@ -2406,11 +2574,19 @@ class Qwen4DecoderLayer(nn.Module):
         if pa:
             t0 = time.perf_counter()
         if self.layer_type == "linear_attention":
-            attn_out = self.linear_attn(block_input, qsl_cpu, computed_cpu)
+            attn_out = self.linear_attn(
+                block_input, qsl_cpu, computed_cpu, state_slots=state_slots
+            )
             if pa:
                 _prof_add("attn_gdn", time.perf_counter() - t0)
         else:
-            attn_out = self.self_attn(block_input, positions, qsl_cpu, computed_cpu)
+            attn_out = self.self_attn(
+                block_input,
+                positions,
+                qsl_cpu,
+                computed_cpu,
+                state_slots=state_slots,
+            )
             if pa:
                 _prof_add("attn_qsa", time.perf_counter() - t0)
 
@@ -2472,14 +2648,14 @@ class Qwen4TextModel(nn.Module):
         # Track the per-layer headcount for loader convenience.
         self.num_layers = self.num_layers
 
-    def reset_state(self) -> None:
+    def reset_state(self, slot: int | None = None) -> None:
         for layer in self.layers:
             if layer.linear_attn is not None:
-                layer.linear_attn.reset_state()
+                layer.linear_attn.reset_state(slot)
             if layer.self_attn is not None:
-                layer.self_attn.reset_state()
+                layer.self_attn.reset_state(slot)
             if layer.ple is not None:
-                layer.ple.reset_state()
+                layer.ple.reset_state(slot)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -2494,6 +2670,7 @@ class Qwen4TextModel(nn.Module):
         ngram_context: torch.Tensor | None = None,
         qsl_cpu: list[int] | None = None,
         computed_cpu: list[int] | None = None,
+        state_slots: list[int] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         if qsl_cpu is None or computed_cpu is None:
@@ -2526,6 +2703,7 @@ class Qwen4TextModel(nn.Module):
                 qsl_cpu=qsl_cpu,
                 computed_cpu=computed_cpu,
                 ngram_context=ngram_context,
+                state_slots=state_slots,
             )
         if pa:
             t0 = time.perf_counter()
@@ -2578,8 +2756,8 @@ class Qwen4ForCausalLM(nn.Module):
             self.vocab_size, self.hidden_size, dtype, device, init=init
         )
 
-    def reset_state(self) -> None:
-        self.model.reset_state()
+    def reset_state(self, slot: int | None = None) -> None:
+        self.model.reset_state(slot)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -2594,6 +2772,7 @@ class Qwen4ForCausalLM(nn.Module):
         ngram_context: torch.Tensor | None = None,
         qsl_cpu: list[int] | None = None,
         computed_cpu: list[int] | None = None,
+        state_slots: list[int] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         return self.model(
@@ -2605,6 +2784,7 @@ class Qwen4ForCausalLM(nn.Module):
             ngram_context=ngram_context,
             qsl_cpu=qsl_cpu,
             computed_cpu=computed_cpu,
+            state_slots=state_slots,
             **kwargs,
         )
 

@@ -189,6 +189,8 @@ class Qwen4AscendModelState(AscendModelState):
         qsl_cpu = [int(v) for v in qsl_np.tolist()]
         computed_np = input_batch.num_computed_tokens_np[:num_reqs]
         computed_cpu = [int(v) for v in computed_np.tolist()]
+        idx_np = input_batch.idx_mapping_np[:num_reqs]
+        state_slots = [int(v) for v in idx_np.tolist()]
         query_start_loc = self.ple_query_start_loc[: num_reqs_padded + 1]
         query_start_loc.copy_(
             input_batch.query_start_loc[: num_reqs_padded + 1]
@@ -199,6 +201,7 @@ class Qwen4AscendModelState(AscendModelState):
         model_inputs.update(
             qsl_cpu=qsl_cpu,
             computed_cpu=computed_cpu,
+            state_slots=state_slots,
             query_start_loc=query_start_loc,
             ngram_context=ngram_context,
         )
@@ -236,6 +239,7 @@ class Qwen4AscendModelState(AscendModelState):
         model_inputs.update(
             qsl_cpu=qsl_cpu,
             computed_cpu=computed_cpu,
+            state_slots=list(range(int(num_reqs))),
             query_start_loc=query_start_loc,
             ngram_context=ngram_context,
         )
@@ -339,8 +343,36 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
             max_len = int(vllm_config.scheduler_config.max_model_len)
         except Exception:
             max_len = int(getattr(model_config, "max_model_len", 0) or 0)
+        try:
+            graph_max_len = int(
+                os.environ.get("QWEN4_910A_GRAPH_MAX_LEN", "1024")
+            )
+        except ValueError:
+            graph_max_len = 1024
+        try:
+            max_num_seqs = int(vllm_config.scheduler_config.max_num_seqs)
+        except Exception:
+            max_num_seqs = 1
+        if self._mtp_enabled and max_num_seqs > 1:
+            raise ValueError(
+                "Qwen4 MTP draft/verify currently supports a single request "
+                "only; set max_num_seqs=1 or disable --speculative-config "
+                "for multi-request serving"
+            )
+        long_context = max_len > graph_max_len
+        if long_context:
+            # The hand-captured target/draft graphs and TBE decode FA kernel
+            # are specialized to a fixed short KV window (default 512).  For
+            # long-context configs use the eager blockwise QSA path and do not
+            # reserve a 32k fixed KV pad.
+            self._graph_decode_enabled = False
+            self._spec_graph_enabled = False
+        if max_num_seqs > 1:
+            # Graph runners were captured for a single request / fixed T.
+            self._graph_decode_enabled = False
+            self._spec_graph_enabled = False
         decode_kv_pad = 0
-        if max_len > 0:
+        if max_len > 0 and not long_context:
             decode_kv_pad = 16
             limit = min(max_len, 32768)
             while decode_kv_pad < limit:
@@ -403,6 +435,27 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
             time.perf_counter() - start,
             skipped,
         )
+        if os.environ.get(
+            "QWEN4_910A_PACK_INT8_EAGER", "0"
+        ) not in ("", "0", "false", "False"):
+            # Long-context / multi-request serving disables the hand-captured
+            # graphs, but the true-int8 routed-expert CCE kernels are also
+            # used by the eager path.  Pack them once at load time so eager
+            # prefill/decode reads int8 weights instead of dequantizing the
+            # logical int8 tensors with torch ops.
+            from .int8_moe import pack_experts_inplace
+
+            packed = 0
+            for layer in self.model.layers:
+                mlp = getattr(layer, "mlp", None)
+                experts = getattr(mlp, "experts", None)
+                if experts is not None and pack_experts_inplace(experts):
+                    packed += 1
+            if packed:
+                vllm_logger.info(
+                    "Qwen4Ascend eagerly packed %d int8 MoE layers",
+                    packed,
+                )
         # Warm up the decode shape (T=1) here: profile run only exercises
         # max_num_batched_tokens, so otherwise the first decode step pays the
         # whole ACLNN/TBE compile time.  Can be disabled for fast bring-up

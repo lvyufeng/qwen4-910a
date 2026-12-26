@@ -108,6 +108,7 @@ def run_case(I: int, T: int, K: int = 8, H: int = 2048, E: int = 256):
 def main():
     run_case(128, 2)
     run_case(128, 16)
+    run_case(128, 32)
     run_case(64, 2)
     run_case(64, 16)
     print("PASS")
