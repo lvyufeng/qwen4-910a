@@ -271,6 +271,37 @@ def test_fixed_path_state_slot(device, tokens):
     assert diff < 2e-4, diff
 
 
+def test_fixed_bucket_64(device, tokens):
+    """Generalized fixed bucket P=64 (chunked prefill) vs dense reference."""
+    _set_env(blockwise="0", fixed="0", pad="16")
+    model = _make_model(device)
+    seq = tokens[:200]
+    ref = _full(model, seq)
+
+    _set_env(blockwise="1", fixed="1", pad="16")
+    model.reset_state()
+    pad = 64
+    outs = []
+    for start in range(0, len(seq), pad):
+        chunk = seq[start : start + pad]
+        q_len = len(chunk)
+        ids = list(chunk) + [0] * (pad - q_len)
+        pos = list(range(start, start + q_len)) + [0] * (pad - q_len)
+        out = _call(
+            model,
+            ids,
+            [0, q_len],
+            [start],
+            pos,
+            state_slots=[2],
+        )
+        outs.append(out[:q_len])
+    got = torch.cat(outs, dim=0)
+    diff = (got - ref).abs().max().item()
+    print(f"fixed bucket P=64 chunked n={len(seq)}: maxdiff={diff:.3e}")
+    assert diff < 2e-4, diff
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="cpu")
@@ -286,6 +317,7 @@ def main():
     test_long_parity_and_chunking(device, tokens)
     test_multi_request_state_slots(device, tokens)
     test_fixed_path_state_slot(device, tokens)
+    test_fixed_bucket_64(device, tokens)
     print("LONGCTX_QSA_TESTS PASS")
 
 

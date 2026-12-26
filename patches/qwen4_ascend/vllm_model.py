@@ -60,6 +60,34 @@ def _all_reduce(x: torch.Tensor) -> torch.Tensor:
     return tensor_model_parallel_all_reduce(x)
 
 
+def _select_token_bucket(
+    num_tokens: int,
+    qsl_cpu: list[int] | None,
+    token_buckets: list[int],
+    decode_buckets: list[int] | None,
+) -> int:
+    """Choose the padded forward width for a batch.
+
+    Batched decode used to be padded to the smallest prefill bucket (16),
+    multiplying HC/MoE work by 8x for a 2-request decode step.  Keep small
+    decode-only batches at 2/4/8 rows; prefill still uses the token buckets.
+    """
+    if num_tokens <= 1 or qsl_cpu is None:
+        return num_tokens
+    is_decode = len(qsl_cpu) > 2 and all(
+        int(qsl_cpu[i + 1]) - int(qsl_cpu[i]) == 1
+        for i in range(len(qsl_cpu) - 1)
+    )
+    if is_decode and decode_buckets:
+        for b in decode_buckets:
+            if b >= num_tokens:
+                return b
+    for b in token_buckets:
+        if b >= num_tokens:
+            return b
+    return num_tokens
+
+
 class Qwen4AscendModelState(AscendModelState):
     """Inject CPU request metadata and PLE n-gram context into model inputs."""
 
@@ -86,11 +114,29 @@ class Qwen4AscendModelState(AscendModelState):
         self.ple_query_start_loc = torch.zeros(
             self.max_num_reqs + 1, dtype=torch.int32, device=self.device
         )
+        # Compile the fixed-shape fill kernel during engine init.  Otherwise
+        # the first _prepare_ngram_context call pays a TBE compile on the
+        # first request (previously ~10-30s depending on num_reqs).
+        self.ngram_context.fill_(self.ngram_eos_token_id)
+        self.ngram_context.copy_(
+            torch.full_like(
+                self.ngram_context, self.ngram_eos_token_id, device="cpu"
+            ).to(self.device)
+        )
+        self.ple_query_start_loc.copy_(
+            torch.zeros(
+                int(self.ple_query_start_loc.numel()),
+                dtype=self.ple_query_start_loc.dtype,
+                device="cpu",
+            ).to(self.device)
+        )
 
     def _prepare_ngram_context(self, input_batch, req_states) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
-        num_reqs_padded = input_batch.num_reqs_after_padding
-        context = self.ngram_context[:num_reqs_padded]
+        # Always update the full fixed-size buffer: slicing by num_reqs /
+        # num_reqs_padded makes the fill_/copy_ ops change shape the first
+        # time a second request joins, which costs a 20s+ TBE compile on 910A.
+        context = self.ngram_context
         context.fill_(self.ngram_eos_token_id)
         if num_reqs == 0 or self.ngram_context_len == 0:
             return context
@@ -134,8 +180,10 @@ class Qwen4AscendModelState(AscendModelState):
                     break
             if not need_fallback:
                 set_last_ctx(hist_rows)
-                ctx = torch.tensor(hist_rows, dtype=context.dtype)
-                context[:num_reqs].copy_(ctx.to(context.device))
+                rows = [[eos] * k for _ in range(int(context.shape[0]))]
+                rows[:num_reqs] = hist_rows
+                ctx = torch.tensor(rows, dtype=context.dtype)
+                context.copy_(ctx.to(context.device))
                 return context
         except Exception:
             pass
@@ -191,9 +239,22 @@ class Qwen4AscendModelState(AscendModelState):
         computed_cpu = [int(v) for v in computed_np.tolist()]
         idx_np = input_batch.idx_mapping_np[:num_reqs]
         state_slots = [int(v) for v in idx_np.tolist()]
-        query_start_loc = self.ple_query_start_loc[: num_reqs_padded + 1]
+        query_start_loc = self.ple_query_start_loc
+        qsl_padded = input_batch.query_start_loc_np[
+            : num_reqs_padded + 1
+        ].tolist()
+        fill = int(qsl_padded[-1]) if qsl_padded else 0
+        qsl_padded = [int(v) for v in qsl_padded]
+        if len(qsl_padded) < int(query_start_loc.numel()):
+            qsl_padded.extend(
+                [fill] * (int(query_start_loc.numel()) - len(qsl_padded))
+            )
+        else:
+            qsl_padded = qsl_padded[: int(query_start_loc.numel())]
         query_start_loc.copy_(
-            input_batch.query_start_loc[: num_reqs_padded + 1]
+            torch.tensor(qsl_padded, dtype=query_start_loc.dtype).to(
+                query_start_loc.device
+            )
         )
         ngram_context = self._prepare_ngram_context(input_batch, req_states)
         if os.path.exists("/tmp/qwen4_no_ngram_ctx"):
@@ -234,7 +295,7 @@ class Qwen4AscendModelState(AscendModelState):
         for q in query_lens.detach().to("cpu").tolist():
             qsl_cpu.append(qsl_cpu[-1] + int(q))
         computed_cpu = [0] * int(num_reqs)
-        ngram_context = self.ngram_context[:num_reqs]
+        ngram_context = self.ngram_context
         ngram_context.fill_(self.ngram_eos_token_id)
         model_inputs.update(
             qsl_cpu=qsl_cpu,
@@ -282,6 +343,15 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
                 buckets.append(max_bt)
             buckets = sorted(set(buckets))
         self._token_buckets = buckets
+        env_decode_buckets = os.environ.get(
+            "QWEN4_910A_DECODE_BUCKETS", "2,4,8"
+        ).strip()
+        if env_decode_buckets:
+            self._decode_buckets = sorted(
+                {int(x) for x in env_decode_buckets.split(",") if x.strip()}
+            )
+        else:
+            self._decode_buckets = []
         self._bucket_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._bucket_device = device
         self._graph_decode_enabled = os.environ.get(
@@ -353,6 +423,7 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
             max_num_seqs = int(vllm_config.scheduler_config.max_num_seqs)
         except Exception:
             max_num_seqs = 1
+        self._max_num_seqs = max_num_seqs
         if self._mtp_enabled and max_num_seqs > 1:
             raise ValueError(
                 "Qwen4 MTP draft/verify currently supports a single request "
@@ -495,6 +566,40 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
                     warm_t,
                     time.perf_counter() - t0,
                 )
+                if (
+                    self._max_num_seqs > 1
+                    and not self._mtp_enabled
+                    and self._bucket_enabled
+                    and self._decode_buckets
+                ):
+                    t1 = time.perf_counter()
+                    dec_w = self._decode_bucket_for(2)
+                    d_ids = torch.zeros(
+                        dec_w, dtype=torch.long, device=device
+                    )
+                    d_pos = torch.arange(
+                        dec_w, dtype=torch.long, device=device
+                    )
+                    self.reset_state()
+                    with torch.no_grad():
+                        self.forward(
+                            input_ids=d_ids,
+                            positions=d_pos,
+                            qsl_cpu=[0, 1, 2],
+                            computed_cpu=[0, 0],
+                            state_slots=[0, 1],
+                            ngram_context=None,
+                        )
+                    if hasattr(torch, "npu") and hasattr(
+                        torch.npu, "synchronize"
+                    ):
+                        torch.npu.synchronize()
+                    self.reset_state()
+                    vllm_logger.info(
+                        "Qwen4Ascend multi-request warmup T=%d done in %.1fs",
+                        dec_w,
+                        time.perf_counter() - t1,
+                    )
             except Exception as exc:  # pragma: no cover
                 vllm_logger.warning(
                     "Qwen4Ascend warmup failed (ignored): %s", exc
@@ -507,6 +612,218 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
         # Return our local parameter names (checkpoint names differ because of
         # the language_model prefix and TP sharding).
         return {name for name, _ in self.named_parameters()}
+
+    def _prefill_pad_min(self) -> int:
+        try:
+            return max(16, int(os.environ.get("QWEN4_910A_PREFILL_PAD", "16")))
+        except ValueError:
+            return 16
+
+    def _prefill_bucket_for(self, q_len: int) -> int:
+        pad_min = self._prefill_pad_min()
+        floor = max(int(q_len), pad_min)
+        for b in self._token_buckets:
+            if b >= floor:
+                return int(b)
+        return ((floor + 15) // 16) * 16
+
+    def _decode_bucket_for(self, count: int) -> int:
+        if count <= 1:
+            return 1
+        for b in self._decode_buckets:
+            if b >= count:
+                return int(b)
+        for b in self._token_buckets:
+            if b >= count and b >= self._prefill_pad_min():
+                return int(b)
+        return count
+
+    def _pad_buffer(self, width: int, input_ids, positions):
+        buf = self._bucket_buffers.get(width)
+        if (
+            buf is None
+            or int(buf[0].shape[0]) != width
+            or buf[0].dtype != input_ids.dtype
+            or buf[0].device != input_ids.device
+        ):
+            buf = (
+                torch.zeros(
+                    width, dtype=input_ids.dtype, device=input_ids.device
+                ),
+                torch.zeros(
+                    width, dtype=positions.dtype, device=positions.device
+                ),
+            )
+            self._bucket_buffers[width] = buf
+        return buf
+
+    def _forward_multi_request(
+        self,
+        kwargs,
+        input_ids,
+        positions,
+        qsl_cpu,
+        computed_cpu,
+        num_tokens,
+    ):
+        """Run multi-request batches as shape-stable single-request chunks.
+
+        The legacy multi-request path mixes arbitrary ``q_len`` values in one
+        forward, so every mixed prefill/decode step compiles a new ACLNN/TBE
+        kernel set (observed 10-90s stalls on 910A).  Split each request:
+
+        * prefill requests run through the single-request fixed bucket path
+          (``P=16/32/...``, query rows padded and masked by the core);
+        * decode requests are grouped in one forward padded to a small decode
+          bucket (2/4/8), keeping the 2-request steady state at T=2 instead of
+          T=16.
+
+        Request states are keyed by ``state_slots`` and ngram rows are sliced
+        from the wrapper-prepared tensor, so the pieces are independent.  The
+        hidden rows are written back in the original token order.
+        """
+        if os.environ.get("QWEN4_910A_SPLIT_MULTI_REQ", "1") in (
+            "",
+            "0",
+            "false",
+            "False",
+        ):
+            return None
+        if (
+            input_ids is None
+            or positions is None
+            or qsl_cpu is None
+            or computed_cpu is None
+            or input_ids.shape[0] != positions.shape[0]
+        ):
+            return None
+        qsl = [int(v) for v in qsl_cpu]
+        comps = [int(v) for v in computed_cpu]
+        num_reqs = len(comps)
+        if num_reqs < 1 or len(qsl) != num_reqs + 1:
+            return None
+        if qsl[0] != 0 or qsl[-1] != num_tokens:
+            return None
+        slots = kwargs.get("state_slots")
+        if slots is None:
+            slots = list(range(num_reqs))
+        slots = [int(v) for v in slots]
+        if len(slots) != num_reqs:
+            return None
+        ngram_context = kwargs.get("ngram_context")
+        vocab = int(getattr(self, "vocab_size", 0) or 0)
+        core_forward = CoreQwen4ForCausalLM.forward
+        t_split = time.perf_counter()
+
+        reqs = []
+        for i in range(num_reqs):
+            start, end = qsl[i], qsl[i + 1]
+            q_len = end - start
+            if q_len < 0 or end > num_tokens:
+                return None
+            if q_len == 0:
+                continue
+            reqs.append((i, start, end, q_len, comps[i], slots[i]))
+        if not reqs:
+            return None
+
+        pieces: list[tuple[int, int, torch.Tensor]] = []
+
+        # Prefill requests: one fixed-shape (P) forward per request.
+        for i, start, end, q_len, comp, slot in reqs:
+            if q_len <= 1:
+                continue
+            p = self._prefill_bucket_for(q_len)
+            ids_b, pos_b = self._pad_buffer(p, input_ids, positions)
+            ids_b.zero_()
+            pos_b.zero_()
+            ids_b[:q_len].copy_(input_ids[start:end])
+            pos_b[:q_len].copy_(positions[start:end])
+            if vocab > 0:
+                ids_b.clamp_(0, vocab - 1)
+            ng = (
+                ngram_context[i : i + 1]
+                if ngram_context is not None
+                else None
+            )
+            sub = core_forward(
+                self,
+                input_ids=ids_b,
+                positions=pos_b,
+                qsl_cpu=[0, q_len],
+                computed_cpu=[comp],
+                state_slots=[slot],
+                ngram_context=ng,
+            )
+            if int(sub.shape[0]) < q_len:
+                return None
+            pieces.append((start, end, sub[:q_len]))
+
+        # Decode requests: one batched forward padded to a small decode bucket.
+        decode = [r for r in reqs if r[3] == 1]
+        if decode:
+            b_count = len(decode)
+            width = self._decode_bucket_for(b_count)
+            ids_b, pos_b = self._pad_buffer(width, input_ids, positions)
+            ids_b.zero_()
+            pos_b.zero_()
+            for j, (_, start, _, _, _, _) in enumerate(decode):
+                ids_b[j].copy_(input_ids[start])
+                pos_b[j].copy_(positions[start])
+            if vocab > 0:
+                ids_b.clamp_(0, vocab - 1)
+            ng = None
+            if ngram_context is not None:
+                rows = [
+                    ngram_context[r[0] : r[0] + 1] for r in decode
+                ]
+                ng = rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)
+            sub = core_forward(
+                self,
+                input_ids=ids_b,
+                positions=pos_b,
+                qsl_cpu=list(range(b_count + 1)),
+                computed_cpu=[r[4] for r in decode],
+                state_slots=[r[5] for r in decode],
+                ngram_context=ng,
+            )
+            if int(sub.shape[0]) < b_count:
+                return None
+            for j, r in enumerate(decode):
+                pieces.append((r[1], r[2], sub[j : j + 1]))
+
+        if not pieces:
+            return None
+        first = pieces[0][2]
+        out = torch.empty(
+            (num_tokens, first.shape[1]),
+            dtype=first.dtype,
+            device=first.device,
+        )
+        covered = 0
+        for start, end, part in pieces:
+            out[start:end].copy_(part)
+            covered += end - start
+        if covered != num_tokens:
+            return None
+        if os.environ.get("QWEN4_910A_DEBUG", "0") not in (
+            "",
+            "0",
+            "false",
+            "False",
+        ):
+            from vllm.logger import logger as vllm_logger
+
+            vllm_logger.info(
+                "Qwen4Ascend split done: T=%d reqs=%d prefill=%d decode=%d "
+                "in %.2fs",
+                num_tokens,
+                len(reqs),
+                sum(1 for r in reqs if r[3] > 1),
+                len(decode),
+                time.perf_counter() - t_split,
+            )
+        return out
 
     def forward(self, *args, **kwargs):
         if args:
@@ -535,6 +852,37 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
         qsl_cpu = kwargs.get("qsl_cpu")
         computed_cpu = kwargs.get("computed_cpu")
         num_tokens = int(input_ids.shape[0]) if input_ids is not None else -1
+        if (
+            self._bucket_enabled
+            and not self._mtp_enabled
+            and num_tokens > 1
+            and qsl_cpu is not None
+            and computed_cpu is not None
+            and len(computed_cpu) > 1
+        ):
+            split_out = self._forward_multi_request(
+                kwargs,
+                input_ids,
+                positions,
+                qsl_cpu,
+                computed_cpu,
+                num_tokens,
+            )
+            if split_out is not None:
+                if self._spec_graph_enabled:
+                    self._spec_graph_needs_sync = True
+                if self._graph_decode_enabled:
+                    self._graph_needs_sync = True
+                if debug:
+                    from vllm.logger import logger as vllm_logger
+
+                    vllm_logger.info(
+                        "Qwen4Ascend split forward: T=%d qsl=%s computed=%s",
+                        num_tokens,
+                        qsl_cpu,
+                        computed_cpu,
+                    )
+                return split_out
         num_bucketed = num_tokens
         if (
             self._bucket_enabled
@@ -542,10 +890,12 @@ class Qwen4AscendForCausalLM(CoreQwen4ForCausalLM):
             and positions is not None
             and num_tokens > 1
         ):
-            for b in self._token_buckets:
-                if b >= num_tokens:
-                    num_bucketed = b
-                    break
+            num_bucketed = _select_token_bucket(
+                num_tokens,
+                qsl_cpu,
+                self._token_buckets,
+                self._decode_buckets,
+            )
             if num_bucketed > num_tokens:
                 # Prefer a zero-copy view into vLLM's input buffers: the rows
                 # past num_tokens are in-bounds padding that every fixed

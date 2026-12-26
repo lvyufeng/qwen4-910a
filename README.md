@@ -237,6 +237,11 @@ qwen4-910a/
   `state_slots` 隔离，长度 > `QWEN4_910A_GRAPH_MAX_LEN`（默认 1024）时关闭
   手工图改走 eager blockwise。TP4 真 int8 实测 801-token prompt 暖 26.7 s，
   2 路并发（106/121 token prompt + 16 decode）首次 75/77 s、暖 10.1/12.3 s；
+  2026-12-26 后续加入多请求请求拆分前向（prefill 走单请求固定 bucket、decode
+  按 2/4/8 bucket 合并）与固定 shape 的 ngram context 准备：首次 2 路并发
+  降至约 33 s（`MAX_BATCHED_TOKENS=16`），`MAX_BATCHED_TOKENS=64` 下 801-token
+  prompt 首次 58.4 s、暖 21.3 s；稳态并发 12–15 s，仍受 eager 逐层 Python
+  循环限制，没有真正提升多路吞吐；
   距离 1M 多路并发仍缺 TBE/TIK 可变长 FA + paged KV、CCE 大 chunk GDN、
   多请求固定路径/batched decode 与 KV 分片/offload（详见
   `docs/implementation.md` 3.13）。
@@ -252,9 +257,10 @@ qwen4-910a/
   `torch.npu.NPUGraph` 均失败；已改为 `aclmdlRIBuildBegin` 手工建图（见上）。
   首次请求建图+编译约 59.6 s（TP4 真 int8 实测；早期 TP8 FP16 约 86–99 s）；
   图按固定 batch/长度特化。
-- **`MAX_NUM_SEQS=1`** 为当前性能基线；多请求（2 路）正确性已通过状态槽
-  在 TP4 int8 服务上验证，但仍走 legacy 动态形状与 16 行 bucket padding，
-  尚无 batched prefill/decode 内核；多请求 + MTP 会被 wrapper 拒绝。
+- **`MAX_NUM_SEQS=1`** 为当前性能基线；2 路并发正确性已在 TP4 int8 验证，
+  2026-12-26 起由 wrapper 拆分请求以避开动态 shape 编译，但仍是逐请求
+  eager 前向，尚无 batched prefill/decode 内核；多请求 + MTP 会被 wrapper
+  拒绝。
 - **MTP 下的 greedy 分叉**：MTP + 图路径下，同一 prompt 重复运行仍可能输出
   "France is not London" / "Germany is Berlin…" 等不同分支（概率约 30–50%，
   与目标模型近 tie 非确定性及 PLE ngram context/回滚有关，尚未完全定位）；

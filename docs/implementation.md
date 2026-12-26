@@ -925,6 +925,80 @@ SPEC_CONFIG=0 bash scripts/serve_qwen4_tp8.sh ...
 paged KV；大 chunk CCE GDN 扫描；多请求固定 prefill/batched decode；MTP
 多请求与长上下文适配；KV 量化/分片/offload；1M 精度与稀疏 indexer。
 
+### 3.14 多请求请求拆分、P=64 大 chunk 与隐藏编译点（2026-12-26）
+
+打开 `QWEN4_910A_DEBUG=1` 后定位到多请求真正的冷启动瓶颈：vLLM chunked
+prefill 调度器会产生大量**混合 batch**（例如 `qsl=[0,1,16]` 一条 decode +
+一条 15-token prefill，`qsl=[0,7,16]` 两条不同 q_len 的 prefill）。legacy
+多请求路径按每条请求的实际 `q_len` 组合进入 GDN/QSA/PLE，导致每个新组合
+触发一组 ACLNN/TBE 编译：实测一次 `T=16 qsl=[0,7,16]
+computed=[0,112]` 的 forward 耗时 **90.6 s**，之后的同类 step 约 0.5 s；
+2 路并发首次 75–77 s 中很大一部分来自这些动态 shape 与
+`prepare_inputs` 的编译。另有两个容易漏掉的点：
+
+- `_prepare_ngram_context` 原来按 `num_reqs` 切片做 `fill_` / `copy_`，
+  首次从 1 个请求变成 2 个请求时新 shape 会再触发约 20–30 s TBE 编译；
+- vLLM 的 profile run 会以 `max_num_seqs` 构造多请求 dummy batch（如
+  `qsl=[0, 32, 64]`），是预编译固定 shape 的机会，但也会拉长启动。
+
+**实现**（`vllm_model.py`）：
+
+- **请求拆分前向** `_forward_multi_request`（`QWEN4_910A_SPLIT_MULTI_REQ=1`
+  默认开启，`=0` 回退 legacy 多请求路径）：多请求 batch 不再整批进入
+  legacy；先按请求拆分：
+  - `q_len>1` 的 prefill 请求逐条走**单请求固定 bucket 路径**，padding 到
+    不小于 `max(q_len, QWEN4_910A_PREFILL_PAD)` 的 token bucket（16/32/64…），
+    GDN/QSA/PLE 的固定 tile/固定行数逻辑与单请求完全复用；
+  - `q_len==1` 的 decode 请求合并成一次 core 前向，按
+    `QWEN4_910A_DECODE_BUCKETS`（默认 `2,4,8`）pad 到小 bucket，避免 2 路
+    decode 也按 16 行计算；
+  - 状态按 `state_slots` 隔离，`ngram_context` 按请求行切片；子前向的
+    hidden 行按原始 token 顺序写回，输出形状与 vLLM 要求一致。
+- **decode bucket 选择**：`_select_token_bucket` / `_decode_bucket_for`
+  统一选桶；纯 decode 2 路现在实际跑 `T=2`（debug 日志可见连续
+  `T=2 qsl=[0,1,2]`）。
+- **固定 shape 准备**：`_prepare_ngram_context` 始终对完整的
+  `self.ngram_context`（`max_num_reqs × k`）做 `fill_`/`copy_`，并在
+  `Qwen4AscendModelState.__init__` 里先执行一次 `fill_` 预编译；`query_start_loc`
+  也改为固定长度 buffer 的 host→device copy，避免随 `num_reqs_padded` 变 shape。
+- **启动预热**：`load_weights` 的 warmup 增加 `max_num_seqs>1` 时的
+  2 路 decode（`qsl=[0,1,2]`）预编译，首次约 18–20 s；profile run 的多请求
+  前向会被拆分路径接管，从而在启动期预编译固定 P 的 prefill。
+- **P=64 支持验证**：`tests/test_longctx_qsa.py` 新增固定 bucket `P=64`
+  分块（200 token = 64+64+64+8）对 dense 参考，maxdiff **1.19e-7**。
+
+**TP4 真 int8 实测**（`MAX_MODEL_LEN=2048 MAX_NUM_SEQS=2 SPEC_CONFIG=0
+GRAPH_DECODE=0 QWEN4_910A_PACK_INT8_EAGER=1 QWEN4_910A_DEBUG=1`）：
+
+- **`MAX_BATCHED_TOKENS=16` + 拆分路径**：
+  - 短请求首请求：prefill forward 1.3 s（profile 已预编译 P=16），wall
+    14.7 s（包含首次请求其他初始化）；
+  - 2 路并发（106/121 token prompt + 16 decode）：首次 **33.3 s**（旧
+    legacy 75–77 s），重复 **12.2/14.4 s**（旧 10.1/12.3 s，拆分后稳态略慢，
+    因为 prefill 与 decode 分开做）；
+  - debug 显示混合 step 被拆成一次 P=16 固定 prefill（~0.43 s）加一次
+    T=1 decode（~0.25 s），不再出现 10–90 s 的新 shape 编译；
+    纯 decode 两路 `T=2` 每步约 0.38 s。
+- **`MAX_BATCHED_TOKENS=64` + 拆分路径**：
+  - 启动 profile 的多请求 P=32 首次编译约 105 s（一次性）；
+  - 801-token prompt：首次 **58.4 s**（max_bt16 73.2 s；max_bt64 legacy
+    138 s），重复 **21.3 s**（max_bt16 26.7 s；debug 日志增加开销）；
+  - 2 路并发：模型 step 日志合计约 9 s（P=64 prefill 1.5–2.0 s/步 +
+    T=2 decode 0.38 s/步），但修复前的端到端 wall 为 54/39 s，其中包含
+    首次/切换 batch 形态时 `prepare_inputs`/调度侧约 20–30 s 的编译空档；
+    固定 shape 的 ngram context 改动已消除其中已确认的 `fill_/copy_` 形状
+    编译，max_bt64 的完整复测留待下一轮（需要重新编译 P=32/P=64 启动缓存）。
+- 单请求 eager decode（`T=1`）约 **0.25–0.27 s/token**，而原 512 图路径约
+  0.023 s/token；长上下文配置目前对所有请求关闭了手工图（即使实际 context
+  ≤512），短上下文混合图/长上下文 eager 是后续优化点。
+
+**结论**：拆分前向消除了多请求混合 batch 的最大动态编译来源，把首次 2 路并发
+从 75–77 s 降到 33 s 左右，并证明 `P=64`、`T=2` 固定 bucket 和状态槽在真机
+可用；但拆分本身不增加稳态吞吐（prefill P=16 每请求单独做，2 路预算最多
+会算 32 行），且多请求 decode 每步仍需 16 层×Python 循环，0.38 s/step 的
+eager 路径离 batched graph/TBE 内核仍有数量级差距。下一步应把“固定 slot +
+batched decode”下沉到内核，而不是继续在 wrapper 拆 batch。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度首次编译：已解决（2026-12-25，见 3.12）**：GDN/QSA/PLE
@@ -947,12 +1021,14 @@ paged KV；大 chunk CCE GDN 扫描；多请求固定 prefill/batched decode；M
 4. **非 greedy 采样性能**：为保证 TP rank 一致，非 greedy 在 CPU 做 Gumbel-max
    （每 token 约几 ms + D2H/H2D），对 250ms/token 的 decode 占比小；
    若未来 batch 增大可改带 seed 的 NPU kernel。
-5. **`MAX_NUM_SEQS=1` 基线**：单请求 decode 快路径覆盖最好；多并发请求会走
-   旧 legacy 路径。2026-12-26 已用 TP4 真 int8、`MAX_NUM_SEQS=2` 验证两路
-   并发 prefill/decode 正确（状态槽按 `idx_mapping` 隔离，暖缓存 wall
-   10.1/12.3 s，含 106/121 token prompt + 16 decode）；但多请求 prefill/decode
-   还是逐请求 Python 循环与 16 行 bucket padding，首次并发冷编译约 75 s，
-   MTP 多请求未支持（wrapper 对 `max_num_seqs>1` 且启用 MTP 直接报错）。
+5. **`MAX_NUM_SEQS=1` 基线**：单请求 decode 快路径覆盖最好。2026-12-26
+   已用 TP4 真 int8、`MAX_NUM_SEQS=2` 验证两路并发 prefill/decode 正确；
+   请求拆分前向（见 3.14）把多请求 prefill 固定到单请求 bucket、decode
+   固定到 2/4/8 bucket，首次并发约 33 s（旧 legacy 75–77 s），稳态
+   12–15 s（106/121 token prompt + 16 decode）；但每个子请求仍逐层走
+   Python 循环，P=16 拆分会重复计算 padding（2 路最多算 32 行），稳态
+   吞吐尚未超过 legacy；MTP 多请求未支持（wrapper 对 `max_num_seqs>1`
+   且启用 MTP 直接报错）。
 6. **手工 `aclmdlRI` 图而非 ACLGraph**：910A 当前驱动/固件下 `torch.npu.NPUGraph`
    与 `aclmdlRICaptureBegin` 均失败；已实现手工 `aclmdlRIBuildBegin` 建图
    （见 3.6），但图按固定 T / 形状特化，首次构建约 90 s，且 target/draft 图与

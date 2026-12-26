@@ -166,6 +166,21 @@ python scripts/install_qwen4_vllm.py
 - 测试：CPU `python tests/test_longctx_qsa.py`；NPU/CPU 对比
   `python tests/test_longctx_npu_chunks.py`（首次新算子 TBE 编译较慢）。
 
+## 多请求请求拆分与固定 shape 准备（2026-12-26）
+
+- `QWEN4_910A_SPLIT_MULTI_REQ=1`（默认）：多请求 batch 在 wrapper 中拆分，
+  prefill 请求逐条走单请求固定 bucket（`P=16/32/64…`），decode 请求按
+  `QWEN4_910A_DECODE_BUCKETS`（默认 `2,4,8`）合并成一次 core 前向；隐藏状态
+  按原 token 顺序写回。`=0` 回退旧的整批 legacy 路径。
+- `QWEN4_910A_DECODE_BUCKETS`：纯 decode 小批量桶，避免 2 路 decode 按 16 行
+  计算；`QWEN4_910A_PREFILL_PAD` 仍是最小 prefill bucket。
+- `_prepare_ngram_context` 改为对完整 `self.ngram_context` 固定 shape
+  更新，并在 model state 初始化时预编译 `fill_`；`query_start_loc` 也使用
+  固定长度 copy，避免首次出现 2 个请求时触发 20–30 s 的 TBE 编译。
+- `load_weights` 在 `max_num_seqs>1` 时额外 warmup 一次 T=2 多请求 decode。
+- `tests/test_longctx_qsa.py` 增加固定 `P=64` 分块对拍（200 tokens，
+  maxdiff 1.19e-7）。
+
 ## 备注
 
 - 模型文本配置通过 `scripts/prepare_qwen4_text_config.py` 生成（禁用 mRoPE）。
