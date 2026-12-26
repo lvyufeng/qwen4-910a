@@ -116,6 +116,143 @@ def _eager_slots(fg) -> list[int]:
     return slots
 
 
+def _chunk_slots(fg, n_sub: int) -> list[list[int]]:
+    """Distinct launch slots for sub-chunks launched without a sync."""
+    if n_sub <= 1:
+        return [_eager_slots(fg)]
+    pool = getattr(fg, "_int8_eager_chunk_slots", None)
+    if pool is None:
+        pool = []
+        setattr(fg, "_int8_eager_chunk_slots", pool)
+    while len(pool) < int(n_sub):
+        pool.append(fg.alloc_slots(4))
+    return pool[: int(n_sub)]
+
+
+def _param_cache(fg):
+    cache = getattr(fg, "_int8_moe_params_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(fg, "_int8_moe_params_cache", cache)
+    return cache
+
+
+def _scratch_cache(fg):
+    cache = getattr(fg, "_int8_moe_scratch_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(fg, "_int8_moe_scratch_cache", cache)
+    return cache
+
+
+def _get_params(fg, T, K, I, H, G_gu, PG, G_dn, dev):
+    cache = _param_cache(fg)
+    key = (int(T), int(K), int(I), int(H), str(dev))
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    if len(cache) >= 128:
+        cache.clear()
+    vals = (
+        torch.tensor([T, H], dtype=torch.int32, device=dev),
+        torch.tensor([T * K, I], dtype=torch.int32, device=dev),
+        torch.tensor([T, K, I, H, G_gu, PG], dtype=torch.int32, device=dev),
+        torch.tensor([T, K, I, H, 0], dtype=torch.int32, device=dev),
+    )
+    cache[key] = vals
+    return vals
+
+
+def _get_scratch(fg, Tsub, K, I, H, dev):
+    cache = _scratch_cache(fg)
+    key = (int(Tsub), int(K), int(I), int(H), str(dev))
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    if len(cache) >= 64:
+        cache.clear()
+    vals = (
+        torch.empty(
+            Tsub, H // 32, 16, 32, dtype=torch.int8, device=dev
+        ),
+        torch.empty(Tsub, 8, dtype=torch.float32, device=dev),
+        torch.empty(Tsub * K, I, dtype=torch.float16, device=dev),
+        torch.empty(
+            Tsub * K, I // 32, 16, 32, dtype=torch.int8, device=dev
+        ),
+        torch.empty(Tsub * K, 8, dtype=torch.float32, device=dev),
+    )
+    cache[key] = vals
+    return vals
+
+
+def _launch_chunk(
+    fg,
+    slots,
+    experts,
+    x_ptr,
+    ids_ptr,
+    topk_ptr,
+    out_ptr,
+    T,
+    K,
+    I,
+    H,
+    G_gu,
+    G_dn,
+    PG,
+    scratch,
+    params,
+    stream,
+):
+    prep_x_slot, gu_slot, prep_a_slot, dn_slot = slots
+    az_x, scale_x, act, az_a, scale_a = scratch
+    p_prep_x, p_prep_a, p_gu, p_dn = params
+    fg.launch_int8_prep(
+        prep_x_slot,
+        T,
+        x_ptr,
+        int(az_x.data_ptr()),
+        int(scale_x.data_ptr()),
+        int(p_prep_x.data_ptr()),
+        stream,
+    )
+    fg.launch_moe_int8_gate_up(
+        gu_slot,
+        T * K * (G_gu // PG),
+        int(az_x.data_ptr()),
+        int(scale_x.data_ptr()),
+        ids_ptr,
+        int(experts.gate_up_packed.data_ptr()),
+        int(experts.gate_up_scale_packed.data_ptr()),
+        int(act.data_ptr()),
+        int(p_gu.data_ptr()),
+        stream,
+    )
+    fg.launch_int8_prep(
+        prep_a_slot,
+        T * K,
+        int(act.data_ptr()),
+        int(az_a.data_ptr()),
+        int(scale_a.data_ptr()),
+        int(p_prep_a.data_ptr()),
+        stream,
+    )
+    fg.launch_moe_int8_down(
+        dn_slot,
+        T * G_dn,
+        int(az_a.data_ptr()),
+        int(scale_a.data_ptr()),
+        ids_ptr,
+        topk_ptr,
+        int(experts.down_packed.data_ptr()),
+        int(experts.down_scale.data_ptr()),
+        out_ptr,
+        int(p_dn.data_ptr()),
+        stream,
+    )
+
+
 def run_int8_moe_eager(
     experts,
     x: torch.Tensor,
@@ -138,103 +275,80 @@ def run_int8_moe_eager(
     K = int(top_k)
     I = int(local_intermediate)
     H = int(hidden_size)
-    if T > 16:
-        if I % 32 != 0 or H % 256 != 0:
-            raise RuntimeError(
-                f"unsupported int8 eager MoE geometry T={T} I={I} H={H}"
-            )
-        # The CCE prep kernel stages up to 16 tokens in one M=16 fractal.
-        # Larger prefill chunks are processed in 16-token sub-chunks so the
-        # fixed-shape prefill path can keep P > 16 without hitting the geometry
-        # guard; a native T>16 kernel is a separate optimization.
-        out = torch.empty(T, H, dtype=torch.float16, device=x.device)
-        for s in range(0, T, 16):
-            e = min(s + 16, T)
-            out[s:e].copy_(
-                run_int8_moe_eager(
-                    experts,
-                    x[s:e],
-                    ids[s * K : e * K],
-                    topk_w[s * K : e * K],
-                    top_k,
-                    local_intermediate,
-                    hidden_size,
-                    num_experts,
-                )
-            )
-        return out
-    if T <= 0 or T > 16 or I % 32 != 0 or H % 256 != 0:
+    if T <= 0 or I % 32 != 0 or H % 256 != 0:
         raise RuntimeError(
             f"unsupported int8 eager MoE geometry T={T} I={I} H={H}"
         )
+    if x.dtype != torch.float16:
+        raise RuntimeError(f"int8 eager MoE expects fp16 x, got {x.dtype}")
     G_gu = I // 16
     G_dn = H // 256
-    KBH = H // 32
-    KBI = I // 32
     PG = G_gu // 2 if G_gu >= 8 and G_gu % 2 == 0 else max(1, G_gu)
     dev = x.device
     x_c = x.contiguous()
     ids_c = ids.to(torch.int32).contiguous()
     topk_c = topk_w.to(torch.float16).contiguous()
-
-    az_x = torch.empty(T, KBH, 16, 32, dtype=torch.int8, device=dev)
-    scale_x = torch.empty(T, 8, dtype=torch.float32, device=dev)
-    act = torch.empty(T * K, I, dtype=torch.float16, device=dev)
-    az_a = torch.empty(T * K, KBI, 16, 32, dtype=torch.int8, device=dev)
-    scale_a = torch.empty(T * K, 8, dtype=torch.float32, device=dev)
     out = torch.empty(T, H, dtype=torch.float16, device=dev)
-    p_prep_x = torch.tensor([T, H], dtype=torch.int32, device=dev)
-    p_prep_a = torch.tensor([T * K, I], dtype=torch.int32, device=dev)
-    p_gu = torch.tensor(
-        [T, K, I, H, G_gu, PG], dtype=torch.int32, device=dev
-    )
-    p_dn = torch.tensor([T, K, I, H, 0], dtype=torch.int32, device=dev)
 
     flush_task_queue(dev)
     stream = int(torch.npu.current_stream(dev).npu_stream)
-    slots = _eager_slots(fg)
-    prep_x_slot, gu_slot, prep_a_slot, dn_slot = slots
-    fg.launch_int8_prep(
-        prep_x_slot,
-        T,
-        int(x_c.data_ptr()),
-        int(az_x.data_ptr()),
-        int(scale_x.data_ptr()),
-        int(p_prep_x.data_ptr()),
-        stream,
-    )
-    fg.launch_moe_int8_gate_up(
-        gu_slot,
-        T * K * (G_gu // PG),
-        int(az_x.data_ptr()),
-        int(scale_x.data_ptr()),
-        int(ids_c.data_ptr()),
-        int(experts.gate_up_packed.data_ptr()),
-        int(experts.gate_up_scale_packed.data_ptr()),
-        int(act.data_ptr()),
-        int(p_gu.data_ptr()),
-        stream,
-    )
-    fg.launch_int8_prep(
-        prep_a_slot,
-        T * K,
-        int(act.data_ptr()),
-        int(az_a.data_ptr()),
-        int(scale_a.data_ptr()),
-        int(p_prep_a.data_ptr()),
-        stream,
-    )
-    fg.launch_moe_int8_down(
-        dn_slot,
-        T * G_dn,
-        int(az_a.data_ptr()),
-        int(scale_a.data_ptr()),
-        int(ids_c.data_ptr()),
-        int(topk_c.data_ptr()),
-        int(experts.down_packed.data_ptr()),
-        int(experts.down_scale.data_ptr()),
-        int(out.data_ptr()),
-        int(p_dn.data_ptr()),
-        stream,
-    )
+    if T <= 16:
+        scratch = _get_scratch(fg, T, K, I, H, dev)
+        params = _get_params(fg, T, K, I, H, G_gu, PG, G_dn, dev)
+        _launch_chunk(
+            fg,
+            _eager_slots(fg),
+            experts,
+            int(x_c.data_ptr()),
+            int(ids_c.data_ptr()),
+            int(topk_c.data_ptr()),
+            int(out.data_ptr()),
+            T,
+            K,
+            I,
+            H,
+            G_gu,
+            G_dn,
+            PG,
+            scratch,
+            params,
+            stream,
+        )
+        return out
+
+    # Larger prefill chunks: enqueue all 16-token sub-chunks back-to-back on
+    # the stream after a single flush.  Each sub-chunk uses its own launch
+    # slots (so static kernel args cannot be overwritten before execution);
+    # the internal scratch buffers are reused in stream order.
+    n_sub = (T + 15) // 16
+    Tsub = min(16, T)
+    scratch = _get_scratch(fg, Tsub, K, I, H, dev)
+    slot_groups = _chunk_slots(fg, n_sub)
+    x_base = int(x_c.data_ptr())
+    ids_base = int(ids_c.data_ptr())
+    topk_base = int(topk_c.data_ptr())
+    out_base = int(out.data_ptr())
+    for j, s in enumerate(range(0, T, 16)):
+        ts = min(16, T - s)
+        params = _get_params(fg, ts, K, I, H, G_gu, PG, G_dn, dev)
+        _launch_chunk(
+            fg,
+            slot_groups[j],
+            experts,
+            x_base + s * H * 2,
+            ids_base + s * K * 4,
+            topk_base + s * K * 2,
+            out_base + s * H * 2,
+            ts,
+            K,
+            I,
+            H,
+            G_gu,
+            G_dn,
+            PG,
+            scratch,
+            params,
+            stream,
+        )
+    fg._last_int8_moe_batched = (T, n_sub)
     return out

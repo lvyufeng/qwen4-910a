@@ -1139,6 +1139,58 @@ SiLU、q/k L2 norm、head repeat、softmax/sigmoid 门控等一批小算子；�
   缓存后该现象仍存在，推测是其他层某个 q_len 相关 TBE 形状的首次编译被
   同步点放大，后续需要用编译/执行 tracing 进一步定位并预热。
 
+### 3.17 int8 MoE 单次路由/共享专家 + 子块批量发射（2026-12-26）
+
+**动机**：3.16 之后 T=64 单 chunk 约 0.49 s，其中 `moe_total≈275 ms/40`
+（约 56%），远高于 GDN。`Qwen4MoE.forward` 把 token 按 16 切成 4 段，
+每段都重复做一次 router linear/softmax/topk 和共享专家 GEMM；每次
+`run_int8_moe_eager` 又各自 `flush_task_queue` 一次，并且每层每 forward
+都重新创建 params 设备张量和 `az_x/scale_x/act/az_a/scale_a` 临时 buffer。
+
+**实现**：
+
+- `int8_moe.py`：
+  - 在 `FusedGdn` 单例上按几何/T 缓存 `p_prep_x/p_prep_a/p_gu/p_dn`
+    设备张量和 int8 内部 scratch buffer，跨层、跨 forward 复用；
+  - 抽出 `_launch_chunk`；`run_int8_moe_eager` 在 `T>16` 时不再递归
+    逐段同步，而是准备好整段 `x_c/ids_c/topk_c/out` 后只做一次
+    `flush_task_queue`，再为每个 16-token 子块分配独立 launch slot 组
+    （避免静态 kernel args 被提前覆盖），按 stream 顺序连续发射
+    prep→gate_up→prep→down 四类 CCE kernel，子块之间复用内部 scratch，
+    输出直接写到 `out` 对应行切片；最后一个不足 16 的子块用参数 `T=ts`
+    和缓存参数张量处理；
+  - `T<=16` 路径同样改为使用缓存的 params/scratch。
+- `core.py::Qwen4MoE.forward`：当 `experts.int8_packed` 且
+  `16 < T <= 128` 且 `QWEN4_MOE_INT8_SINGLE!=0`（默认开启）时，整个
+  bucket（如 P=64）只做一次 router/shared-expert/topk/softmax，再调用
+  批量化的 `run_int8_moe_eager`；共享专家最后一次性加回。更大的 T 或
+  非 int8 专家仍走原 16-token 循环。
+
+**验证**：
+
+- `scripts/test_int8_moe.py` 增加 T=48/T=64 用例：T=2/16/32/48/64 相对
+  W8A8 torch 参考的 cos ≥0.999925、maxdiff 0.0007–0.0028；PASS。
+- 新增 `scripts/test_int8_moe_layer.py`（H=256, I=128, E=8, K=2，真实
+  packed int8 权重）对比旧 16-token 循环（`QWEN4_MOE_INT8_SINGLE=0`）与
+  单次路径（=1）：
+  - T=17/32/48/64 输出 **maxdiff=0.00000、cos=1.000000**（逐位一致）；
+  - T=64 单层平均耗时（含 sync）由 **5.424 ms 降到 1.599 ms**（3.4×）；
+  - PASS。
+- **TP4 真 int8 服务，MAX_BATCHED_TOKENS=64**（其余配置同 3.16）：
+  - T=64 单 chunk forward 从 0.49–0.56 s 降到 **0.28–0.39 s**；
+  - 801-token prompt：首次 40.9 s（T=64 single-pass 新形状首次冷编译），
+    暖 **6.5 s**（3.16 为 9.28 s，再降 1.43×；3.14 为 21.3 s）；输出正确；
+  - 2 路并发（106/121 token + 16 decode）：暖 **6.2–6.4 s**（3.16 为
+    11.8 s，再降 ~1.9×）；单请求 121 prompt+16 decode 4.1 s、106+16 5.1 s；
+  - 首次出现的 P=64/P=32 调度形状仍有冷编译（本次观察到 27–46 s 的
+    首次/换形状请求）；
+  - 观察到并发 greedy 输出在多次运行间偶有不同（如 water 请求的
+    “Water boils…” 与中文译文交替），但旧/新 MoE 路径逐位一致，且单请求
+    重复结果稳定；更可能来自不同调度 chunk/bucket 形状下 QSA/GDN 的数值
+    差异，而非 MoE 路径，仍记录为待收敛的确定性/分块一致性项。
+- CPU 回归：`tests/test_prefill_fixed.py`、`tests/test_core.py --device cpu
+  --dtype float32` PASS。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度首次编译：已解决（2026-12-25，见 3.12）**：GDN/QSA/PLE

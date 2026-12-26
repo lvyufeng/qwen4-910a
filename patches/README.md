@@ -216,6 +216,21 @@ python scripts/install_qwen4_vllm.py
   T=1 decode 0.22–0.23 s/token。新 partial `valid_T` 首次仍有 ~8 s 冷编译
   待定位。
 
+## int8 MoE 单次路由/共享专家 + 子块批量发射（2026-12-26）
+
+- `int8_moe.py`：在 `FusedGdn` 上缓存 params 设备张量与 int8 内部 scratch；
+  `run_int8_moe_eager` 对 T>16 只做一次 `flush_task_queue`，为每个 16-token
+  子块分配独立 launch slot 组并在同一 stream 上连续发射四类 CCE kernel，
+  输出直接写入 `out` 切片；T<=16 路径也复用缓存。
+- `core.py::Qwen4MoE`：`int8_packed` 且 `16<T<=128` 时整 bucket 只做一次
+  router/softmax/topk/共享专家，再调用批量 `run_int8_moe_eager`；
+  `QWEN4_MOE_INT8_SINGLE=0` 可强制回旧 16-token 循环。
+- 测试：`scripts/test_int8_moe.py` 增加 T=48/64（cos≥0.999925）；
+  `scripts/test_int8_moe_layer.py` 旧/新 MoE 路径 T=17/32/48/64 输出
+  maxdiff=0.00000，T=64 单层 5.424→1.599 ms（3.4×）。
+- TP4 真 int8 max_bt64：801-token 暖 9.28→6.5 s；2 路并发暖 11.8→6.2–6.4 s；
+  T=64 chunk 0.49–0.56→0.28–0.39 s。
+
 ## 备注
 
 - 模型文本配置通过 `scripts/prepare_qwen4_text_config.py` 生成（禁用 mRoPE）。

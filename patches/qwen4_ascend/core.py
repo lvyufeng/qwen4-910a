@@ -1927,6 +1927,73 @@ class Qwen4MoE(nn.Module):
         t_total = x.shape[0]
         out = torch.zeros_like(x)
         pa = _prof_active()
+        self._last_int8_single = False
+        use_int8 = bool(getattr(self.experts, "int8_packed", False))
+        single_env = os.environ.get("QWEN4_MOE_INT8_SINGLE", "1") not in (
+            "",
+            "0",
+            "false",
+            "False",
+        )
+        if use_int8 and single_env and 16 < t_total <= 128:
+            # Single router / shared-expert pass for the whole fixed bucket;
+            # the routed int8 experts still run 16-token sub-chunks inside
+            # run_int8_moe_eager but with one flush and cached scratch.
+            if pa:
+                t_router = time.perf_counter()
+            fused_rs = F.linear(x, self._fused_router_shared_weight())
+            if self.shared_expert is not None:
+                logits, sg_logit, s_g, s_u = fused_rs.split(
+                    [
+                        self.num_experts,
+                        1,
+                        self.local_shared_intermediate,
+                        self.local_shared_intermediate,
+                    ],
+                    dim=-1,
+                )
+            else:
+                logits = fused_rs
+                sg_logit = s_g = s_u = None
+            logits = logits.float()
+            probs = torch.softmax(logits, dim=-1)
+            topk_w, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
+            if self.norm_topk_prob:
+                topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
+            if self.routed_scaling_factor != 1.0:
+                topk_w = topk_w * self.routed_scaling_factor
+            topk_w = topk_w.to(x.dtype)
+            if pa:
+                _prof_add("moe_router", time.perf_counter() - t_router)
+            if pa:
+                t_experts = time.perf_counter()
+            from .int8_moe import run_int8_moe_eager
+
+            acc = run_int8_moe_eager(
+                self.experts,
+                x,
+                topk_idx.reshape(-1),
+                topk_w.reshape(-1),
+                self.top_k,
+                self.local_intermediate,
+                self.hidden_size,
+                self.num_experts,
+            )
+            if pa:
+                _prof_add("moe_experts", time.perf_counter() - t_experts)
+            if pa:
+                t_shared = time.perf_counter()
+            if self.shared_expert is not None:
+                sg = torch.sigmoid(sg_logit)
+                s_act = F.silu(s_g) * s_u
+                s_out = F.linear(
+                    s_act, self.shared_expert.down_proj.weight
+                )
+                acc = acc + s_out * sg
+            if pa:
+                _prof_add("moe_shared", time.perf_counter() - t_shared)
+            self._last_int8_single = True
+            return self.tp.all_reduce(acc)
         # Chunk tokens to bound the gathered-expert activation memory.
         chunk = 16
         top_k = self.top_k

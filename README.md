@@ -249,6 +249,9 @@ qwen4-910a/
   在 `MAX_BATCHED_TOKENS=16` 降至 **15.1 s**、`=64` 降至 **9.28 s**，
   2 路并发暖 9.8–11.8 s，T=1 decode 约 0.22 s/token；新 partial
   `valid_T` 的首次 ~8 s 冷编译仍是待定位项；
+  随后把 int8 MoE 改为整 bucket 单次 router/共享专家 + 16-token 子块批量
+  发射（缓存 params/scratch），`MAX_BATCHED_TOKENS=64` 下 801-token 暖
+  耗时降至 **6.5 s**，2 路并发暖 **6.2–6.4 s**，T=64 chunk 0.28–0.39 s；
   距离 1M 多路并发仍缺 TBE/TIK 可变长 FA + paged KV、CCE 大 chunk GDN、
   多请求固定路径/batched decode 与 KV 分片/offload（详见
   `docs/implementation.md` 3.13）。
