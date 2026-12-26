@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -967,6 +968,13 @@ def run_gdn_front_recur_chunk_eager(
     fg = get_fused_gdn_front_chunk()
     if fg is None:
         raise RuntimeError("fused GDN front+chunk kernels are not available")
+    debug_timing = os.environ.get("QWEN4_FUSED_GDN_DEBUG", "0") not in (
+        "",
+        "0",
+        "false",
+        "False",
+    )
+    t_start = time.perf_counter() if debug_timing else 0.0
     T_buf = int(T_buf)
     valid_T = max(0, min(int(valid_T), T_buf))
     if valid_T <= 0:
@@ -1102,6 +1110,7 @@ def run_gdn_front_recur_chunk_eager(
         b_c = pad_b
     pf_key = (geo, "f", valid_T, tail, lanes_pad, qkv_stride)
     pf = param_cache.get(pf_key)
+    new_pf = pf is None
     if pf is None:
         if len(param_cache) >= 256:
             param_cache.clear()
@@ -1124,6 +1133,7 @@ def run_gdn_front_recur_chunk_eager(
         param_cache[pf_key] = pf
     pr_key = (geo, "r", valid_T, tail)
     pr = param_cache.get(pr_key)
+    new_pr = pr is None
     if pr is None:
         if len(param_cache) >= 256:
             param_cache.clear()
@@ -1158,7 +1168,9 @@ def run_gdn_front_recur_chunk_eager(
             device=dev,
         )
         bufs["snap_ssm"][tail] = snap_ssm
+    t_prep_done = time.perf_counter() if debug_timing else 0.0
     flush_task_queue(dev)
+    t_flush_done = time.perf_counter() if debug_timing else 0.0
     stream = int(torch.npu.current_stream(dev).npu_stream)
     front_slot, rec_slot = cache["slots"]
     fg.launch_gdn_front_chunk(
@@ -1180,6 +1192,7 @@ def run_gdn_front_recur_chunk_eager(
         int(pf.data_ptr()),
         stream,
     )
+    t_front_done = time.perf_counter() if debug_timing else 0.0
     fg.launch_gdn_recurrent_chunk(
         int(rec_slot),
         int(blocks_rec),
@@ -1194,6 +1207,21 @@ def run_gdn_front_recur_chunk_eager(
         int(pr.data_ptr()),
         stream,
     )
+    t_recur_done = time.perf_counter() if debug_timing else 0.0
+    if debug_timing and (
+        new_pf
+        or new_pr
+        or (t_recur_done - t_start) > 0.05
+    ):
+        print(
+            f"[qwen4-fused-gdn] T_buf={T_buf} valid={valid_T} "
+            f"tail={tail} new_params={int(new_pf)}/{int(new_pr)} "
+            f"prep={t_prep_done - t_start:.4f}s "
+            f"flush={t_flush_done - t_prep_done:.4f}s "
+            f"front={t_front_done - t_flush_done:.4f}s "
+            f"recur={t_recur_done - t_front_done:.4f}s",
+            flush=True,
+        )
     gdn._last_fused_front = (T_buf, valid_T, tail)
     return bufs["o"], snap_conv, snap_ssm, tail
 

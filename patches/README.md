@@ -231,6 +231,19 @@ python scripts/install_qwen4_vllm.py
 - TP4 真 int8 max_bt64：801-token 暖 9.28→6.5 s；2 路并发暖 11.8→6.2–6.4 s；
   T=64 chunk 0.49–0.56→0.28–0.39 s。
 
+## QSA 自适应 query tile 与 GDN 冷启动分解（2026-12-26）
+
+- `core.py::_blockwise_attention`：`lq==1` 用 `q_block=1`；`lq<=64` 直接用
+  `q_block=lq`（固定 P=16/32/64 bucket 整个 query 为一块，无 padding）；
+  更长 legacy chunk 用 `QWEN4_QSA_QUERY_BLOCK`（默认 64）。
+- 验证：`tests/test_longctx_qsa.py`、`tests/test_prefill_fixed.py`、
+  `tests/test_core.py --device cpu --dtype float32` PASS；TP4 max_bt64
+  801-token 暖 6.5→5.68 s，T=64 chunk 暖 0.21–0.27 s，2 路并发暖 ~6.4 s。
+- `fused_gdn.py` 新增 `QWEN4_FUSED_GDN_DEBUG=1`：把 GDN 耗时拆成
+  prep/flush/front/recur；定位到冷启动主要在 `prep`（首批 T_buf 的
+  dt/an 重复 pad 与 a/b contiguous TBE 编译），而不是 launch/flush；
+  QSA 调整后新 partial valid_T=47 首现仅 0.41 s（prep 0.17 s）。
+
 ## 备注
 
 - 模型文本配置通过 `scripts/prepare_qwen4_text_config.py` 生成（禁用 mRoPE）。

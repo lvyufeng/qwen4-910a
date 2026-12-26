@@ -252,6 +252,9 @@ qwen4-910a/
   随后把 int8 MoE 改为整 bucket 单次 router/共享专家 + 16-token 子块批量
   发射（缓存 params/scratch），`MAX_BATCHED_TOKENS=64` 下 801-token 暖
   耗时降至 **6.5 s**，2 路并发暖 **6.2–6.4 s**，T=64 chunk 0.28–0.39 s；
+  再把 QSA blockwise query tile 按 bucket 自适应（`lq<=64` 整块），801-token
+  暖耗时降至 **5.68 s**，T=64 chunk 暖 0.21–0.27 s，并定位到冷启动主要在
+  首批 bucket 的 TBE/拷贝编译（GDN `prep`），非 launch/flush；
   距离 1M 多路并发仍缺 TBE/TIK 可变长 FA + paged KV、CCE 大 chunk GDN、
   多请求固定路径/batched decode 与 KV 分片/offload（详见
   `docs/implementation.md` 3.13）。

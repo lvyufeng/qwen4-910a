@@ -66,7 +66,7 @@ def _qsa_kv_block() -> int:
 
 
 def _qsa_query_block() -> int:
-    return max(1, _env_int("QWEN4_QSA_QUERY_BLOCK", 16))
+    return max(1, _env_int("QWEN4_QSA_QUERY_BLOCK", 64))
 
 
 def _snapshot_tail() -> int:
@@ -1505,9 +1505,17 @@ class Qwen4Attention(nn.Module):
             return torch.zeros_like(q)
         lq = int(q.shape[0])
         block = _qsa_kv_block()
-        # Single-token decode must not pay for 16 padded query rows; larger
-        # prefill/decode batches keep a fixed query tile.
-        q_block = 1 if lq == 1 else _qsa_query_block()
+        # Decode (one query row) and fixed prefill buckets (P=16/32/64) use
+        # the whole query tensor as one tile: no padded query rows and 4x
+        # fewer Python/ACLNN launches at P=64 than the old q_block=16.
+        # Longer legacy prefill chunks keep a static 64-row tile so growing
+        # context still only changes the KV loop count.
+        if lq == 1:
+            q_block = 1
+        elif lq <= 64:
+            q_block = lq
+        else:
+            q_block = _qsa_query_block()
         num_q_blocks = (lq + q_block - 1) // q_block
         padded_q = num_q_blocks * q_block
         if padded_q != lq:

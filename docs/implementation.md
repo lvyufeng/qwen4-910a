@@ -1191,6 +1191,55 @@ SiLU、q/k L2 norm、head repeat、softmax/sigmoid 门控等一批小算子；�
 - CPU 回归：`tests/test_prefill_fixed.py`、`tests/test_core.py --device cpu
   --dtype float32` PASS。
 
+### 3.18 QSA 自适应 query tile + GDN 冷启动分解（2026-12-26）
+
+**QSA query tile 调整**：
+
+- 3.17 后 T=64 单 chunk profile 中 QSA 仍占 ~20–25%。`_blockwise_attention`
+  原来固定 `q_block=16`，P=64 bucket 会被拆成 4 个 q block、4 倍 Python/
+  ACLNN 小 op 发射。改为：
+  - `lq==1`（decode）仍 `q_block=1`；
+  - `lq<=64` 时 `q_block=lq`（固定 P=16/32/64 bucket 整个 query 作为一块，
+    无 padding 行）；
+  - 更长 legacy chunk 用默认 `QWEN4_QSA_QUERY_BLOCK=64` 的静态 tile，
+    上下文增长仍只改变 KV block 循环次数。
+- 验证：
+  - `tests/test_longctx_qsa.py`（CPU，540-token dense 对拍、分块、固定
+    P=64 等）全部 PASS，maxdiff 仍 1.19e-7 / 0.0e+00；
+  - `tests/test_prefill_fixed.py`、`tests/test_core.py --device cpu
+    --dtype float32` PASS；
+  - TP4 真 int8 MAX_BATCHED_TOKENS=64：801-token prompt 暖耗时
+    **6.5 s→5.68 s**（相对 3.17 再降 ~13%），T=64 单 chunk 暖
+    **0.21–0.27 s**（3.17 为 0.28–0.39 s）；2 路并发暖约
+    **6.4 s**（与 3.17 持平，decode 段 q_block=1 未变）；首次 P=64 请求
+    冷编译 24.5 s，之后同形状 0.2 s 级。
+
+**更新后的 T=64 暖 profile（约 251–269 ms/chunk）**：
+
+- `moe_total≈71–75 ms/40`（约 28%：router 18、experts 24–29、
+  shared 15）；
+- `attn_qsa≈62–74 ms/10`（约 25–27%：`qsa_attn` 57–68 + proj 15）；
+- `attn_hc + mlp_hc≈66 ms/80`（约 25%）；
+- `attn_gdn≈44 ms/30`（约 16%：`gdn_recur` 18.5、`gdn_out` 11.8、
+  `gdn_proj` 3.5）；
+- `allreduce≈14 ms`（约 5%）。
+
+**GDN 冷启动分解（新增 `QWEN4_FUSED_GDN_DEBUG=1` 计时）**：
+
+- 启动 profile 期间 `T_buf=1` 首层 `prep=7.7 s`、次层 `prep=4.5 s`；
+  `T_buf=32` 首层 `prep=4.0 s`、次层 `4.3 s`；之后各层 `prep≈0.1 ms`，
+  说明冷开销在 **`prep` 阶段**（每层首次为该 `T_buf` 构建 `dt/an` 重复
+  pad 张量、`a/b.contiguous()` 以及缓存 buffer 的 TBE/拷贝编译），而不是
+  之前怀疑的 `flush_task_queue` 或 launch；`flush` 只在等待前面层的
+  torch op 首次编译时偶发几秒。
+- 在 QSA tile 调整后的服务上，新 partial `T=47`（此进程首次出现）的
+  GDN `prep=0.17 s`、`flush=0.0003 ms`，整个 forward 0.41 s，未再出现
+  此前 ~8 s 的 partial 冷停顿；首次完整 P=64 chunk 的 24.5 s 是主要冷
+  开销（含上述 prep 与 QSA/MoE 新形状编译）。
+- 后续优化方向：把 `dt/an` 改为固定长度设备侧 repeat（消除每 T_buf 的
+  D2H/H2D 形状），并在启动 warmup 中显式跑一遍 P=16/32/64 的空请求以
+  吸收首次 TBE 编译。
+
 ## 4. 已知限制与后续方向
 
 1. **新 prompt 长度首次编译：已解决（2026-12-25，见 3.12）**：GDN/QSA/PLE
